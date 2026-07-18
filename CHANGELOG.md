@@ -1,5 +1,11 @@
 ## vNext - xxxx-xx-xx
 
+### Features
+- Added support for **Modbus/TCP Security** (mbaps): TLS-secured Modbus TCP with mutual X.509
+  certificate authentication and certificate-role-based authorization (`ModbusTcpClient.Connect(...)`
+  / `ModbusTcpServer.StartSecure(...)` with `ModbusTcpClientSecurityOptions` /
+  `ModbusTcpServerSecurityOptions`). Available on `netstandard2.1` and `net8.0`.
+
 ### Breaking changes
 - The constructors of `ModbusTcpClient` and `ModbusRtuClient` have been unified so that both accept an `ILogger`.
 

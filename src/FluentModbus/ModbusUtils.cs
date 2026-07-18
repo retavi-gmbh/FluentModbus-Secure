@@ -3,7 +3,7 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-#if NETSTANDARD2_1_OR_GREATER
+#if !NETSTANDARD2_0
 using System.Diagnostics.CodeAnalysis;
 #endif
 
@@ -12,10 +12,10 @@ namespace FluentModbus;
 internal static class ModbusUtils
 {
 #if NETSTANDARD2_0
-    public static bool TryParseEndpoint(ReadOnlySpan<char> value, out IPEndPoint? result)
+    public static bool TryParseEndpoint(ReadOnlySpan<char> value, out IPEndPoint? result, ushort defaultPort = 502)
 #endif
-#if NETSTANDARD2_1_OR_GREATER
-    public static bool TryParseEndpoint(ReadOnlySpan<char> value, [NotNullWhen(true)] out IPEndPoint? result)
+#if !NETSTANDARD2_0
+    public static bool TryParseEndpoint(ReadOnlySpan<char> value, [NotNullWhen(true)] out IPEndPoint? result, ushort defaultPort = 502)
 #endif
     {
         var addressLength = value.Length;
@@ -32,7 +32,7 @@ internal static class ModbusUtils
 
         if (IPAddress.TryParse(value[..addressLength].ToString(), out var address))
         {
-            var port = 502U;
+            var port = (uint)defaultPort;
 
             if (addressLength == value.Length ||
                 (uint.TryParse(value[(addressLength + 1)..].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out port) && port <= 65536))

@@ -8,12 +8,21 @@ namespace FluentModbus;
 /// <summary>
 /// A Modbus TCP server.
 /// </summary>
-public class ModbusTcpServer : ModbusServer
+public partial class ModbusTcpServer : ModbusServer
 {
     #region Fields
 
     private bool _leaveOpen;
     private ITcpClientProvider? _tcpClientProvider;
+
+    // When set (via StartSecure), each accepted TcpClient is upgraded to a TLS-secured stream
+    // (Modbus/TCP Security) before a request handler is created. The returned 'Session' object
+    // carries the negotiated certificate role. Null for plain Modbus TCP.
+    private Func<TcpClient, Task<(Stream Stream, object? Session)>>? _secureUpgrade;
+
+    // Number of accepted connections that have been reserved against MaxConnections but not yet
+    // added to RequestHandlers (e.g. still performing the TLS handshake). Guarded by 'Lock'.
+    private int _pendingConnectionCount;
 
     #endregion
 
@@ -96,13 +105,22 @@ public class ModbusTcpServer : ModbusServer
     /// <param name="leaveOpen"><see langword="true"/> to leave the TCP client provider open after the <see cref="ModbusTcpServer"/> object is stopped or disposed; otherwise, <see langword="false"/>.</param>
     public void Start(ITcpClientProvider tcpClientProvider, bool leaveOpen = false)
     {
+        Start(tcpClientProvider, leaveOpen, secureUpgrade: null);
+    }
+
+    private void Start(ITcpClientProvider tcpClientProvider, bool leaveOpen, Func<TcpClient, Task<(Stream Stream, object? Session)>>? secureUpgrade)
+    {
         _tcpClientProvider = tcpClientProvider;
         _leaveOpen = leaveOpen;
+        _secureUpgrade = secureUpgrade;
 
         base.StopProcessing();
         base.StartProcessing();
 
         RequestHandlers = new List<ModbusTcpRequestHandler>();
+
+        lock (Lock)
+            _pendingConnectionCount = 0;
 
         // accept clients asynchronously
         /* https://stackoverflow.com/questions/2782802/can-net-task-instances-go-out-of-scope-during-run */
@@ -110,26 +128,13 @@ public class ModbusTcpServer : ModbusServer
         {
             while (!CTS.IsCancellationRequested)
             {
-                // There are no default timeouts (SendTimeout and ReceiveTimeout = 0), 
+                // There are no default timeouts (SendTimeout and ReceiveTimeout = 0),
                 // use ConnectionTimeout instead.
                 var tcpClient = await _tcpClientProvider.AcceptTcpClientAsync();
-                var requestHandler = new ModbusTcpRequestHandler(tcpClient, this, Logger);
 
-                lock (Lock)
-                {
-                    if (MaxConnections > 0 &&
-                        /* request handler is added later in 'else' block, so count needs to be increased by 1 */
-                        RequestHandlers.Count + 1 > MaxConnections)
-                    {
-                        tcpClient.Close();
-                    }
-
-                    else
-                    {
-                        RequestHandlers.Add(requestHandler);
-                        Logger.LogInformation($"{RequestHandlers.Count} {(RequestHandlers.Count == 1 ? "client is" : "clients are")} connected");
-                    }
-                }
+                // Handle each accepted client on its own task so that a slow (or hostile) TLS
+                // handshake cannot block the acceptance of other clients.
+                _ = HandleAcceptedClientAsync(tcpClient);
             }
         }, CTS.Token);
 
@@ -139,13 +144,18 @@ public class ModbusTcpServer : ModbusServer
         {
             while (!CTS.IsCancellationRequested)
             {
+                // Collect the handlers to remove under the lock, but dispose them OUTSIDE the lock.
+                // Dispose() waits for the handler's receive task, which may itself be blocking on
+                // 'Lock' inside WriteResponse - waiting for it while holding 'Lock' would deadlock.
+                List<ModbusTcpRequestHandler>? handlersToDispose = null;
+
                 lock (Lock)
                 {
                     // see remarks to "TcpClient.Connected" property
                     // https://docs.microsoft.com/en-us/dotnet/api/system.net.sockets.tcpclient.connected?redirectedfrom=MSDN&view=netframework-4.8#System_Net_Sockets_TcpClient_Connected
                     foreach (var requestHandler in RequestHandlers.ToList())
                     {
-                        if (// This condition may become true if an external TcpClientProvider is used 
+                        if (// This condition may become true if an external TcpClientProvider is used
                             // and the user set a custom read timeout on the provided TcpClient.
                             // This should be the only cause but since "ReceiveRequestAsync" is never
                             // awaited, the actual cause may be different.
@@ -153,31 +163,114 @@ public class ModbusTcpServer : ModbusServer
                             // or there was no request received within the specified timeout
                             requestHandler.LastRequest.Elapsed > ConnectionTimeout)
                         {
-                            try
-                            {
-                                if (requestHandler.CancellationToken.IsCancellationRequested)
-                                    Logger.LogInformation($"Connection {requestHandler.DisplayName} was closed due to an error");
+                            if (requestHandler.CancellationToken.IsCancellationRequested)
+                                Logger.LogInformation($"Connection {requestHandler.DisplayName} was closed due to an error");
 
-                                else
-                                    Logger.LogInformation($"Connection {requestHandler.DisplayName} timed out");
+                            else
+                                Logger.LogInformation($"Connection {requestHandler.DisplayName} timed out");
 
-                                // remove request handler
-                                RequestHandlers.Remove(requestHandler);
-                                Logger.LogInformation($"{RequestHandlers.Count} {(RequestHandlers.Count == 1 ? "client is" : "clients are")} connected");
+                            // remove request handler
+                            RequestHandlers.Remove(requestHandler);
+                            Logger.LogInformation($"{RequestHandlers.Count} {(RequestHandlers.Count == 1 ? "client is" : "clients are")} connected");
 
-                                requestHandler.Dispose();
-                            }
-                            catch
-                            {
-                                // ignore error
-                            }
+                            (handlersToDispose ??= new List<ModbusTcpRequestHandler>()).Add(requestHandler);
                         }
+                    }
+                }
+
+                if (handlersToDispose is not null)
+                {
+                    foreach (var requestHandler in handlersToDispose)
+                    {
+                        try { requestHandler.Dispose(); }
+                        catch { /* ignore error */ }
                     }
                 }
 
                 await Task.Delay(TimeSpan.FromSeconds(1));
             }
         }, CTS.Token);
+    }
+
+    private async Task HandleAcceptedClientAsync(TcpClient tcpClient)
+    {
+        // Reserve a connection slot BEFORE creating the request handler. A handler starts receiving
+        // (and processing) requests as soon as it is constructed, so an over-limit client must be
+        // rejected here - otherwise it could get a response before the limit check runs. The pending
+        // counter accounts for connections that are reserved but not yet added (e.g. still doing the
+        // TLS handshake).
+        lock (Lock)
+        {
+            if (MaxConnections > 0 && RequestHandlers.Count + _pendingConnectionCount >= MaxConnections)
+            {
+                try { tcpClient.Close(); }
+                catch { /* ignore */ }
+
+                return;
+            }
+
+            _pendingConnectionCount++;
+        }
+
+        ModbusTcpRequestHandler requestHandler;
+
+        try
+        {
+            if (_secureUpgrade is not null)
+            {
+                // Perform the TLS handshake (Modbus/TCP Security) and extract the certificate role.
+                var (stream, session) = await _secureUpgrade(tcpClient).ConfigureAwait(false);
+
+                try
+                {
+                    requestHandler = new ModbusTcpRequestHandler(tcpClient, stream, this, Logger, session);
+                }
+                catch
+                {
+                    // The handler owns the stream/session once constructed; on ctor failure we must
+                    // release them here to avoid leaking the SslStream and the client certificate.
+                    try { stream.Dispose(); }
+                    catch { /* ignore */ }
+
+                    (session as IDisposable)?.Dispose();
+                    throw;
+                }
+            }
+
+            else
+            {
+                requestHandler = new ModbusTcpRequestHandler(tcpClient, this, Logger);
+            }
+        }
+        catch (Exception ex)
+        {
+            // e.g. a failed TLS handshake or a client that disconnected mid-handshake.
+            Logger.LogDebug(ex, "The client connection could not be established");
+
+            try { tcpClient.Close(); }
+            catch { /* ignore */ }
+
+            lock (Lock)
+                _pendingConnectionCount--;
+
+            return;
+        }
+
+        // This method runs as a fire-and-forget task, so make sure no exception escapes unobserved.
+        try
+        {
+            lock (Lock)
+            {
+                _pendingConnectionCount--;
+                RequestHandlers.Add(requestHandler);
+                Logger.LogInformation($"{RequestHandlers.Count} {(RequestHandlers.Count == 1 ? "client is" : "clients are")} connected");
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "The client connection could not be registered");
+            requestHandler.Dispose();
+        }
     }
 
     /// <summary>
