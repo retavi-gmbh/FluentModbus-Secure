@@ -69,9 +69,12 @@ If the client is not allowed to do something, the call throws a `ModbusException
 
 - `SslProtocols` – TLS version (default: TLS 1.2, plus TLS 1.3 on net8.0).
 - `RequireClientCertificate` (server) – require mutual TLS (default: true).
+- `DenyByDefault` (server) – reject clients with no role and reject everything if no `Authorize` is set (default: false).
 - `CheckCertificateRevocation` – check if a certificate was revoked (default: false).
 - `HandshakeTimeout` – abort a stalled TLS handshake (default: 10 seconds).
+- `EnforceSpecCipherSuites` – limit to modern, spec-compliant cipher suites (net8.0 + non-Windows only; default: false).
 - `TargetHost` (client) – host name for the TLS check.
+- `ValidateServerName` (client) – also require the server certificate name to match `TargetHost` (default: false).
 - `RemoteCertificateValidationCallback` – your own certificate check (replaces the built-in one).
 
 ### Full example
@@ -139,9 +142,12 @@ Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 
 - `SslProtocols` – TLS-Version (Standard: TLS 1.2, plus TLS 1.3 auf net8.0).
 - `RequireClientCertificate` (Server) – gegenseitiges TLS erzwingen (Standard: true).
+- `DenyByDefault` (Server) – Clients ohne Rolle ablehnen und ohne `Authorize` alles ablehnen (Standard: false).
 - `CheckCertificateRevocation` – prüfen, ob ein Zertifikat gesperrt wurde (Standard: false).
 - `HandshakeTimeout` – hängenden TLS-Handshake abbrechen (Standard: 10 Sekunden).
+- `EnforceSpecCipherSuites` – auf moderne, spec-konforme Cipher-Suites beschränken (nur net8.0 + nicht-Windows; Standard: false).
 - `TargetHost` (Client) – Hostname für die TLS-Prüfung.
+- `ValidateServerName` (Client) – zusätzlich verlangen, dass der Server-Zertifikatsname zu `TargetHost` passt (Standard: false).
 - `RemoteCertificateValidationCallback` – eigene Zertifikatsprüfung (ersetzt die eingebaute).
 
 ### Vollständiges Beispiel

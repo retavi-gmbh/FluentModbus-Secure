@@ -235,22 +235,23 @@ Die Umsetzung ist erfolgt. Überblick über die tatsächlichen Änderungen:
 - Rollenbasierte Autorisierung → `IllegalFunction (0x01)`, inkl. NULL-Rolle
 - Per-Verbindung-Zertifikat-Disposal (kein Leak)
 
-**Teilweise / bewusste Abweichung:**
-- **Cipher-Suite-Enforcement:** Wir setzen die TLS-Version, erzwingen aber nicht programmatisch die Spec-Mindest-Suites (`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` …) bzw. das Verbot schwacher (HMAC-MD5/SHA-1). Grund: MS empfiehlt, die Cipher-Wahl dem OS zu überlassen; `CipherSuitesPolicy` wirft auf Windows. Moderne OS-Defaults erfüllen die Anforderung. → Optional: `CipherSuitesPolicy` nur unter Linux/macOS anbieten.
-- **Server-Identitätsprüfung (Hostname/SAN):** Bei gesetzten `TrustedRootCertificates` prüft der Client die Kette bis zur Trusted-CA, aber **nicht** den Hostnamen. In geschlossenen PKIs üblich; für strikte Prüfung eigenen `RemoteCertificateValidationCallback` setzen oder ohne `TrustedRootCertificates` (dann System-Trust inkl. Hostname).
-- **Autorisierungs-Default:** Ohne gesetztes `Authorize` dürfen alle authentifizierten Clients alles. Spec-Intention ist Pflicht-Autorisierung → in Doku betont; optional strikter Default denkbar.
+**Als Opt-in umgesetzt (Stand: aktuell):**
+- **Cipher-Suite-Enforcement:** `EnforceSpecCipherSuites` beschränkt auf Spec-konforme AEAD-Suites (Mindest `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`). Nur net8.0 + nicht-Windows (`CipherSuitesPolicy` ist ns2.1 nicht verfügbar bzw. wirft auf Windows). Default aus (OS-Wahl).
+- **Server-Identitätsprüfung (Hostname/SAN):** `ValidateServerName` (Client) erzwingt zusätzlich zum Ketten-/Root-Check den Namensabgleich mit `TargetHost`. Default aus.
+- **Autorisierungs-Default:** `DenyByDefault` (Server) lehnt NULL-Rollen-Clients ab und – ohne `Authorize` – alles. Default aus (rückwärtskompatibel).
+- **TLS-Downgrade:** Enforcement der Mindestversion durch Test abgesichert (`Server_RejectsTlsVersionBelowMinimum`).
 
-**Nicht abgedeckt (Framework-Limit oder optional laut Spec):**
+**Nicht abgedeckt (Framework-Limit oder optional laut Spec) – bewusst nur dokumentiert:**
 - **Max Fragment Length Negotiation (RFC 6066):** von .NET `SslStream` nicht exponiert → nicht umsetzbar ohne eigene TLS-Impl. (Renegotiation Indication RFC 5746 erledigt das OS.)
 - **TLS-Session-Tickets / Resumption:** optional, nicht implementiert.
 - **Auth-only NULL-Encryption-Suite (`TLS_RSA_WITH_NULL_SHA256`):** optional, bewusst nicht (keine Klartext-Option).
 - **Secure für `netstandard2.0` und `ModbusRtuOverTcpClient`:** bewusst ausgeschlossen (Entscheidung / Spec-Scope Modbus TCP).
 - **Async-Secure-Connect mit CancellationToken:** Client-`Connect` ist synchron (wie Bestands-API); Handshake ohne Cancellation.
 
-**Empfohlene nächste Schritte für „100 %":**
-1. Test: TLS-1.1-Downgrade wird abgelehnt (aktuell nur implizit).
-2. Optionaler `CipherSuitesPolicy`-Pfad (Linux/macOS) für strikte Cipher-Compliance.
-3. Optionaler strikter Hostname-Check + strikter Autorisierungs-Default (opt-in).
+**Offen für Produktivreife (bewusst später, siehe Entscheidung):**
+1. Interop-Test gegen eine Referenz-mbaps-Implementierung (z. B. `simonvetter/modbus` oder ein Gerät).
+2. Security-Audit der TLS-/Zertifikatslogik.
+3. Last-/DoS-Tests (der `HandshakeTimeout` ist nur der erste Schritt).
 
 ## 8. Empfohlene Reihenfolge (PRs)
 
