@@ -1,0 +1,46 @@
+# Interop harness: our FluentModbus (Modbus/TCP Security) vs. the simonvetter/modbus Go stack.
+# Orchestrated by run.sh. Certificates are shared read-only from ./certs.
+
+services:
+
+  go-server:
+    build:
+      context: ./go
+    environment:
+      MODE: server
+      URL: "tcp+tls://0.0.0.0:5802"
+    volumes:
+      - ./certs:/certs:ro
+
+  dotnet-server:
+    build:
+      context: ..
+      dockerfile: interop/dotnet/Dockerfile
+    environment:
+      MODE: server
+      PORT: "5802"
+    volumes:
+      - ./certs:/certs:ro
+
+  go-client:
+    build:
+      context: ./go
+    environment:
+      MODE: client
+      URL: "tcp+tls://dotnet-server:5802"
+      CLIENT_CERT: /certs/client-operator.cert.pem
+      CLIENT_KEY: /certs/client-operator.key.pem
+    volumes:
+      - ./certs:/certs:ro
+
+  dotnet-client:
+    build:
+      context: ..
+      dockerfile: interop/dotnet/Dockerfile
+    environment:
+      MODE: client
+      HOST: go-server
+      PORT: "5802"
+      ROLE: operator
+    volumes:
+      - ./certs:/certs:ro

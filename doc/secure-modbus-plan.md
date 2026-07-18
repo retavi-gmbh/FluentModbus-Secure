@@ -249,7 +249,8 @@ Die Umsetzung ist erfolgt. Überblick über die tatsächlichen Änderungen:
 - **Async-Secure-Connect mit CancellationToken:** Client-`Connect` ist synchron (wie Bestands-API); Handshake ohne Cancellation.
 
 **Offen für Produktivreife (bewusst später, siehe Entscheidung):**
-1. Interop-Test gegen eine Referenz-mbaps-Implementierung (z. B. `simonvetter/modbus` oder ein Gerät).
+1. ✅ **Interop-Test** gegen die Referenz `simonvetter/modbus` (Go) — Docker-Harness unter `interop/`,
+   beide Richtungen grün (TLS + mutual auth + Rollen). Offen: zweite Gegenprobe mit `pymodbus` (nur Transport).
 2. Security-Audit der TLS-/Zertifikatslogik.
 3. Last-/DoS-Tests (der `HandshakeTimeout` ist nur der erste Schritt).
 

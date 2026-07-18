@@ -18,6 +18,9 @@ internal static class ModbusTls
     /// exactly those roots (typical for private-CA / self-signed Modbus deployments). If neither is
     /// set, <see langword="null"/> is returned so the operating system's default trust applies.
     /// </summary>
+    /// <param name="userCallback">A user-supplied validation callback that, when set, fully replaces the built-in validation.</param>
+    /// <param name="trustedRoots">The set of trusted root certificates to validate the peer against.</param>
+    /// <param name="checkRevocation">Whether to check the peer certificate's revocation status.</param>
     /// <param name="requireNameMatch">When true, a certificate name mismatch is also rejected (server-name validation on the client).</param>
     public static RemoteCertificateValidationCallback? BuildValidationCallback(
         RemoteCertificateValidationCallback? userCallback,
