@@ -1,8 +1,12 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>Lightweight and fast client and server implementation of the Modbus protocol (TCP/RTU, Sync/Async).</Description>
-    <PackageTags>Modbus ModbusTCP ModbusRTU .NET Standard Windows Linux</PackageTags>
+    <!-- Fork of FluentModbus. Published under a distinct package id because "FluentModbus"
+         is owned by the original author on nuget.org. The assembly name and namespace stay
+         "FluentModbus" for source compatibility. -->
+    <PackageId>FluentModbus.Secure</PackageId>
+    <Description>Fork of FluentModbus with Modbus/TCP Security (TLS, mbaps) support. Lightweight Modbus TCP/RTU client and server (Sync/Async). Development project - not production-tested.</Description>
+    <PackageTags>Modbus ModbusTCP ModbusRTU ModbusSecurity mbaps TLS .NET Standard Windows Linux</PackageTags>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <TargetFrameworks>netstandard2.0;netstandard2.1;net8.0</TargetFrameworks>
     <PackageIcon>icon.png</PackageIcon>
