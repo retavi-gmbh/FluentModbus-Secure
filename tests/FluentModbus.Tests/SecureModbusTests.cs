@@ -1,3 +1,4 @@
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Xunit;
 
@@ -169,6 +170,114 @@ public class SecureModbusTests : IClassFixture<XUnitFixture>
         Assert.Equal("operator", ModbusRoleCertificate.GetRole(clientCertificate));
         Assert.Null(ModbusRoleCertificate.GetRole(noRoleCertificate));
         Assert.Equal("1.3.6.1.4.1.50316.802.1", ModbusRoleCertificate.RoleOid);
+    }
+
+    [Fact]
+    public void Server_RejectsTlsVersionBelowMinimum()
+    {
+        // Arrange: server requires TLS 1.3, client offers only TLS 1.2 -> no shared version.
+        using var rootCa = TestCertificates.CreateRootCa();
+        using var serverCertificate = TestCertificates.IssueServerCertificate(rootCa);
+        using var clientCertificate = TestCertificates.IssueClientCertificate(rootCa, "test-client", role: "operator");
+
+        var endpoint = EndpointSource.GetNext();
+
+        var serverOptions = CreateServerOptions(rootCa, serverCertificate);
+        serverOptions.SslProtocols = SslProtocols.Tls13;
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, serverOptions);
+
+        var clientOptions = CreateClientOptions(rootCa, clientCertificate);
+        clientOptions.SslProtocols = SslProtocols.Tls12;
+
+        using var client = new ModbusTcpClient() { ReadTimeout = 5000 };
+
+        // Act / Assert - the version mismatch must fail the handshake.
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            client.Connect(endpoint, clientOptions, ModbusEndianness.LittleEndian);
+            client.ReadHoldingRegisters<short>(0, 0, 1);
+        });
+    }
+
+    [Fact]
+    public void Client_ValidateServerName_RejectsNameMismatch()
+    {
+        // Arrange: the server certificate is valid for "localhost", but the client requires the name
+        // "wrong.example.com" to match.
+        using var rootCa = TestCertificates.CreateRootCa();
+        using var serverCertificate = TestCertificates.IssueServerCertificate(rootCa);
+        using var clientCertificate = TestCertificates.IssueClientCertificate(rootCa, "test-client", role: "operator");
+
+        var endpoint = EndpointSource.GetNext();
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, CreateServerOptions(rootCa, serverCertificate));
+
+        var clientOptions = CreateClientOptions(rootCa, clientCertificate);
+        clientOptions.TargetHost = "wrong.example.com";
+        clientOptions.ValidateServerName = true;
+
+        using var client = new ModbusTcpClient() { ReadTimeout = 5000 };
+
+        // Act / Assert
+        Assert.ThrowsAny<Exception>(() =>
+        {
+            client.Connect(endpoint, clientOptions, ModbusEndianness.LittleEndian);
+            client.ReadHoldingRegisters<short>(0, 0, 1);
+        });
+    }
+
+    [Fact]
+    public void DenyByDefault_RejectsNullRoleClient()
+    {
+        // Arrange: deny-by-default server; client certificate carries no role -> every request denied.
+        using var rootCa = TestCertificates.CreateRootCa();
+        using var serverCertificate = TestCertificates.IssueServerCertificate(rootCa);
+        using var clientCertificate = TestCertificates.IssueClientCertificate(rootCa, "no-role-client", role: null);
+
+        var endpoint = EndpointSource.GetNext();
+
+        var serverOptions = CreateServerOptions(rootCa, serverCertificate, authorize: IsAuthorized);
+        serverOptions.DenyByDefault = true;
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, serverOptions);
+
+        using var client = new ModbusTcpClient();
+        client.Connect(endpoint, CreateClientOptions(rootCa, clientCertificate), ModbusEndianness.LittleEndian);
+
+        // Act / Assert - even a read is rejected because the client has the NULL role.
+        var exception = Assert.Throws<ModbusException>(() => client.ReadHoldingRegisters<short>(0, 0, 1));
+        Assert.Equal(ModbusExceptionCode.IllegalFunction, exception.ExceptionCode);
+    }
+
+    [Fact]
+    public void EnforceSpecCipherSuites_StillCompletesHandshake()
+    {
+        // Arrange: enforcing the spec cipher suites must not break a normal RSA handshake.
+        using var rootCa = TestCertificates.CreateRootCa();
+        using var serverCertificate = TestCertificates.IssueServerCertificate(rootCa);
+        using var clientCertificate = TestCertificates.IssueClientCertificate(rootCa, "test-client", role: "operator");
+
+        var endpoint = EndpointSource.GetNext();
+
+        var serverOptions = CreateServerOptions(rootCa, serverCertificate);
+        serverOptions.EnforceSpecCipherSuites = true;
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, serverOptions);
+        server.GetHoldingRegisters(0)[3] = 1234;
+
+        var clientOptions = CreateClientOptions(rootCa, clientCertificate);
+        clientOptions.EnforceSpecCipherSuites = true;
+
+        using var client = new ModbusTcpClient();
+        client.Connect(endpoint, clientOptions, ModbusEndianness.LittleEndian);
+
+        // Act / Assert
+        Assert.Equal((short)1234, client.ReadHoldingRegisters<short>(0, 3, 1)[0]);
     }
 
     // Example roles-to-rights algorithm: the "operator" role may do anything; every other role is

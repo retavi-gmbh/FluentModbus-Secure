@@ -1,13 +1,14 @@
 #if !NETSTANDARD2_0
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 
 namespace FluentModbus;
 
 /// <summary>
 /// Internal helper that performs the TLS handshake for Modbus/TCP Security connections.
-/// Uses only APIs available on both netstandard2.1 and net8.0.
+/// Uses only APIs available on both netstandard2.1 and net8.0 (cipher-suite enforcement is net8.0 only).
 /// </summary>
 internal static class ModbusTls
 {
@@ -17,10 +18,12 @@ internal static class ModbusTls
     /// exactly those roots (typical for private-CA / self-signed Modbus deployments). If neither is
     /// set, <see langword="null"/> is returned so the operating system's default trust applies.
     /// </summary>
+    /// <param name="requireNameMatch">When true, a certificate name mismatch is also rejected (server-name validation on the client).</param>
     public static RemoteCertificateValidationCallback? BuildValidationCallback(
         RemoteCertificateValidationCallback? userCallback,
         X509Certificate2Collection? trustedRoots,
-        bool checkRevocation)
+        bool checkRevocation,
+        bool requireNameMatch)
     {
         if (userCallback is not null)
             return userCallback;
@@ -31,6 +34,10 @@ internal static class ModbusTls
         return (sender, certificate, chain, sslPolicyErrors) =>
         {
             if (certificate is null)
+                return false;
+
+            // Optional strict server-name validation (SAN/CN must match TargetHost).
+            if (requireNameMatch && (sslPolicyErrors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
                 return false;
 
             using var customChain = new X509Chain();
@@ -65,23 +72,29 @@ internal static class ModbusTls
     /// </summary>
     public static Stream UpgradeClient(NetworkStream innerStream, ModbusTcpClientSecurityOptions options, string targetHost)
     {
-        var validationCallback = BuildValidationCallback(options.RemoteCertificateValidationCallback, options.TrustedRootCertificates, options.CheckCertificateRevocation);
+        var validationCallback = BuildValidationCallback(options.RemoteCertificateValidationCallback, options.TrustedRootCertificates, options.CheckCertificateRevocation, options.ValidateServerName);
         var sslStream = new SslStream(innerStream, leaveInnerStreamOpen: false, validationCallback);
+
+        var clientCertificates = new X509CertificateCollection();
+
+        if (options.Certificate is not null)
+            clientCertificates.Add(options.Certificate);
+
+        var authOptions = new SslClientAuthenticationOptions
+        {
+            TargetHost = options.TargetHost ?? targetHost,
+            ClientCertificates = clientCertificates,
+            EnabledSslProtocols = options.SslProtocols,
+            CertificateRevocationCheckMode = options.CheckCertificateRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck
+        };
+
+        ApplyCipherSuites(authOptions, options);
 
         try
         {
-            var clientCertificates = new X509CertificateCollection();
-
-            if (options.Certificate is not null)
-                clientCertificates.Add(options.Certificate);
-
-            // Bound the handshake: if it stalls, the timeout disposes the stream, which aborts the
-            // blocking AuthenticateAsClient call.
-            using (var timeoutCts = new CancellationTokenSource(options.HandshakeTimeout))
-            using (timeoutCts.Token.Register(() => sslStream.Dispose()))
-            {
-                sslStream.AuthenticateAsClient(options.TargetHost ?? targetHost, clientCertificates, options.SslProtocols, options.CheckCertificateRevocation);
-            }
+            // Bound the handshake with a cancellation token so a stalled server cannot block forever.
+            using var timeoutCts = new CancellationTokenSource(options.HandshakeTimeout);
+            sslStream.AuthenticateAsClientAsync(authOptions, timeoutCts.Token).GetAwaiter().GetResult();
         }
         catch
         {
@@ -99,21 +112,28 @@ internal static class ModbusTls
     /// </summary>
     public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options)
     {
-        var validationCallback = BuildValidationCallback(options.RemoteCertificateValidationCallback, options.TrustedRootCertificates, options.CheckCertificateRevocation);
+        var validationCallback = BuildValidationCallback(options.RemoteCertificateValidationCallback, options.TrustedRootCertificates, options.CheckCertificateRevocation, requireNameMatch: false);
         var sslStream = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false, validationCallback);
 
         X509Certificate2? clientCertificate = null;
 
+        var authOptions = new SslServerAuthenticationOptions
+        {
+            ServerCertificate = options.Certificate,
+            ClientCertificateRequired = options.RequireClientCertificate,
+            EnabledSslProtocols = options.SslProtocols,
+            CertificateRevocationCheckMode = options.CheckCertificateRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck
+        };
+
+        ApplyCipherSuites(authOptions, options);
+
         try
         {
             // Bound the handshake: a client that stalls the TLS handshake would otherwise hold its
-            // connection slot forever. The timeout disposes the stream, aborting the handshake.
+            // connection slot forever.
             using (var timeoutCts = new CancellationTokenSource(options.HandshakeTimeout))
-            using (timeoutCts.Token.Register(() => sslStream.Dispose()))
             {
-                await sslStream
-                    .AuthenticateAsServerAsync(options.Certificate, options.RequireClientCertificate, options.SslProtocols, options.CheckCertificateRevocation)
-                    .ConfigureAwait(false);
+                await sslStream.AuthenticateAsServerAsync(authOptions, timeoutCts.Token).ConfigureAwait(false);
             }
 
             clientCertificate = sslStream.RemoteCertificate is null
@@ -134,5 +154,38 @@ internal static class ModbusTls
             throw;
         }
     }
+
+    // Cipher-suite enforcement is only available on net8.0 (CipherSuitesPolicy is not part of the
+    // netstandard2.1 surface) and not on Windows (Schannel throws on CipherSuitesPolicy).
+    private static void ApplyCipherSuites(SslClientAuthenticationOptions authOptions, ModbusTcpSecurityOptions options)
+    {
+#if NET8_0_OR_GREATER
+        if (options.EnforceSpecCipherSuites && !RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            authOptions.CipherSuitesPolicy = new CipherSuitesPolicy(SpecCipherSuites);
+#endif
+    }
+
+    private static void ApplyCipherSuites(SslServerAuthenticationOptions authOptions, ModbusTcpSecurityOptions options)
+    {
+#if NET8_0_OR_GREATER
+        if (options.EnforceSpecCipherSuites && !RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            authOptions.CipherSuitesPolicy = new CipherSuitesPolicy(SpecCipherSuites);
+#endif
+    }
+
+#if NET8_0_OR_GREATER
+    // Modbus Security mandatory minimum (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) plus other modern
+    // AEAD suites (ECDSA variants and the TLS 1.3 suites).
+    private static readonly System.Net.Security.TlsCipherSuite[] SpecCipherSuites =
+    {
+        System.Net.Security.TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        System.Net.Security.TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        System.Net.Security.TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        System.Net.Security.TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        System.Net.Security.TlsCipherSuite.TLS_AES_128_GCM_SHA256,
+        System.Net.Security.TlsCipherSuite.TLS_AES_256_GCM_SHA384,
+        System.Net.Security.TlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256,
+    };
+#endif
 }
 #endif

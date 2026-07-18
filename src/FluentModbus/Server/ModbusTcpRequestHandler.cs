@@ -121,20 +121,32 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 #if !NETSTANDARD2_0
     protected override bool IsRequestAuthorized(byte rawFunctionCode)
     {
-        // Only secure connections carry a session with an authorization callback.
-        if (_session is not ModbusSecureSession session || session.Options.Authorize is null)
+        // Only secure connections carry a session.
+        if (_session is not ModbusSecureSession session)
             return true;
 
-        var context = new ModbusAuthorizationContext
-        {
-            Role = session.Role,
-            FunctionCode = (ModbusFunctionCode)rawFunctionCode,
-            UnitIdentifier = UnitIdentifier,
-            ConnectionName = DisplayName,
-            ClientCertificate = session.ClientCertificate
-        };
+        var options = session.Options;
 
-        return session.Options.Authorize(context);
+        // In deny-by-default mode a client without a role (NULL role) is always rejected.
+        if (options.DenyByDefault && session.Role is null)
+            return false;
+
+        if (options.Authorize is not null)
+        {
+            var context = new ModbusAuthorizationContext
+            {
+                Role = session.Role,
+                FunctionCode = (ModbusFunctionCode)rawFunctionCode,
+                UnitIdentifier = UnitIdentifier,
+                ConnectionName = DisplayName,
+                ClientCertificate = session.ClientCertificate
+            };
+
+            return options.Authorize(context);
+        }
+
+        // No authorization callback: deny-by-default rejects everything, otherwise allow.
+        return !options.DenyByDefault;
     }
 #endif
 

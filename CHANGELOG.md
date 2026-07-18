@@ -5,6 +5,9 @@
   certificate authentication and certificate-role-based authorization (`ModbusTcpClient.Connect(...)`
   / `ModbusTcpServer.StartSecure(...)` with `ModbusTcpClientSecurityOptions` /
   `ModbusTcpServerSecurityOptions`). Available on `netstandard2.1` and `net8.0`.
+  Includes a bounded TLS handshake (`HandshakeTimeout`), opt-in strict server-name validation
+  (`ValidateServerName`), opt-in deny-by-default authorization (`DenyByDefault`), and opt-in
+  spec cipher-suite enforcement (`EnforceSpecCipherSuites`, net8.0/non-Windows).
 
 ### Breaking changes
 - The constructors of `ModbusTcpClient` and `ModbusRtuClient` have been unified so that both accept an `ILogger`.

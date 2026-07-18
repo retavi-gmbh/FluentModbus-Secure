@@ -53,6 +53,15 @@ public abstract class ModbusTcpSecurityOptions
     /// after this timeout, so it cannot indefinitely hold a connection slot. Default is 10 seconds.
     /// </summary>
     public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// When <see langword="true"/>, restricts the negotiated cipher suites to a modern,
+    /// Modbus-Security-compliant set (mandatory minimum <c>TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256</c>
+    /// plus other AEAD suites). Only effective on net8.0 and non-Windows platforms; ignored on
+    /// netstandard2.1 and on Windows (where the OS does not support programmatic cipher policies).
+    /// Default is <see langword="false"/> (the operating system chooses the cipher suites).
+    /// </summary>
+    public bool EnforceSpecCipherSuites { get; set; } = false;
 }
 
 /// <summary>
@@ -65,6 +74,16 @@ public sealed class ModbusTcpClientSecurityOptions : ModbusTcpSecurityOptions
     /// When <see langword="null"/>, the target IP address is used.
     /// </summary>
     public string? TargetHost { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, the server certificate's name (SAN/CN) must match
+    /// <see cref="TargetHost"/> in addition to chaining to a trusted root. This only applies to the
+    /// built-in validation used together with <see cref="ModbusTcpSecurityOptions.TrustedRootCertificates"/>;
+    /// it is ignored when a custom <see cref="ModbusTcpSecurityOptions.RemoteCertificateValidationCallback"/>
+    /// is set, or when relying on the operating system trust store (which always checks the name).
+    /// Default is <see langword="false"/>.
+    /// </summary>
+    public bool ValidateServerName { get; set; } = false;
 }
 
 /// <summary>
@@ -86,6 +105,15 @@ public sealed class ModbusTcpServerSecurityOptions : ModbusTcpSecurityOptions
     /// clients are allowed to invoke every function code.
     /// </summary>
     public Func<ModbusAuthorizationContext, bool>? Authorize { get; set; }
+
+    /// <summary>
+    /// When <see langword="true"/>, requests are denied unless explicitly allowed: a client with no
+    /// role (NULL role) is always rejected, and if no <see cref="Authorize"/> callback is configured
+    /// every request is rejected. This matches the Modbus Security intent that authorization is
+    /// mandatory. When <see langword="false"/> (default), a missing <see cref="Authorize"/> callback
+    /// allows all authenticated clients.
+    /// </summary>
+    public bool DenyByDefault { get; set; } = false;
 }
 
 /// <summary>
