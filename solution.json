@@ -1,9 +1,9 @@
 {
-    "authors": "https://github.com/Apollo3zehn",
-    "company": "https://github.com/Apollo3zehn",
-    "copyright": "Apollo3zehn",
-    "product": "FluentModbus",
+    "authors": "retavi-gmbh",
+    "company": "retavi-gmbh",
+    "copyright": "Apollo3zehn (original), retavi-gmbh (fork)",
+    "product": "FluentModbus.Secure",
     "license": "MIT",
-    "project-url": "https://apollo3zehn.github.io/FluentModbus",
-    "repository-url": "https://github.com/Apollo3zehn/FluentModbus"
+    "project-url": "https://github.com/retavi-gmbh/FluentModbus-Secure",
+    "repository-url": "https://github.com/retavi-gmbh/FluentModbus-Secure"
 }
