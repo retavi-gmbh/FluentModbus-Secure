@@ -25,7 +25,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key.pem -out ca.cert.pem \
 openssl req -newkey rsa:2048 -nodes -keyout server.key.pem -out server.csr -subj "/CN=localhost"
 cat > server-ext.cnf <<EOF
 [v3]
-subjectAltName = DNS:localhost, DNS:go-server, DNS:dotnet-server, IP:127.0.0.1
+subjectAltName = DNS:localhost, DNS:go-server, DNS:dotnet-server, DNS:py-server, IP:127.0.0.1
 extendedKeyUsage = serverAuth
 basicConstraints = CA:FALSE
 EOF

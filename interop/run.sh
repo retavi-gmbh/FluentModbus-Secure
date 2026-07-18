@@ -43,6 +43,26 @@ $DC run --rm go-client
 $DC stop dotnet-server >/dev/null 2>&1
 
 echo
+echo "== Scenario 3: pymodbus server  <-  C# client (transport + mutual TLS) =="
+$DC up -d py-server
+sleep 4
+
+$DC run --rm -e HOST=py-server dotnet-client
+[ $? -eq 0 ] || { echo ">> scenario 3 FAILED"; fail=1; }
+
+$DC stop py-server >/dev/null 2>&1
+
+echo
+echo "== Scenario 4: C# server  <-  pymodbus client (transport + mutual TLS) =="
+$DC up -d dotnet-server
+sleep 3
+
+$DC run --rm py-client
+[ $? -eq 0 ] || { echo ">> scenario 4 FAILED"; fail=1; }
+
+$DC stop dotnet-server >/dev/null 2>&1
+
+echo
 if [ "$fail" -eq 0 ]; then
     echo "===================="
     echo " INTEROP: ALL PASSED"

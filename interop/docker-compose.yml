@@ -44,3 +44,20 @@ services:
       ROLE: operator
     volumes:
       - ./certs:/certs:ro
+
+  py-server:
+    build:
+      context: ./py
+    environment:
+      MODE: server
+    volumes:
+      - ./certs:/certs:ro
+
+  py-client:
+    build:
+      context: ./py
+    environment:
+      MODE: client
+      HOST: dotnet-server
+    volumes:
+      - ./certs:/certs:ro
