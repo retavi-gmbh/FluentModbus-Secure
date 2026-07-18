@@ -97,7 +97,7 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
         Connect(parsedRemoteEndpoint!, endianness);
     #endif
     
-    #if NETSTANDARD2_1_OR_GREATER
+    #if !NETSTANDARD2_0
         Connect(parsedRemoteEndpoint, endianness);
     #endif
     }

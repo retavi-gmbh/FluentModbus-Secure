@@ -9,7 +9,12 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     #region Fields
 
     private readonly TcpClient _tcpClient;
-    private readonly NetworkStream _networkStream;
+    private readonly Stream _networkStream;
+
+    // Non-null only for Modbus/TCP Security connections. Typed as 'object' so the field can live
+    // in this non-gated file; the actual type (ModbusSecureSession) is only referenced from the
+    // authorization override which is compiled for netstandard2.1 and net8.0.
+    private readonly object? _session;
 
     private ushort _transactionIdentifier;
     private ushort _protocolIdentifier;
@@ -22,11 +27,17 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     #region Constructors
 
     public ModbusTcpRequestHandler(TcpClient tcpClient, ModbusTcpServer tcpServer, ILogger logger)
+        : this(tcpClient, tcpClient.GetStream(), tcpServer, logger, session: null)
+    {
+    }
+
+    public ModbusTcpRequestHandler(TcpClient tcpClient, Stream networkStream, ModbusTcpServer tcpServer, ILogger logger, object? session)
         : base(tcpServer, 260)
     {
         _logger = logger;
         _tcpClient = tcpClient;
-        _networkStream = tcpClient.GetStream();
+        _networkStream = networkStream;
+        _session = session;
 
         DisplayName = ((IPEndPoint)_tcpClient.Client.RemoteEndPoint).Address.ToString();
         CancellationToken.Register(() => _networkStream.Close());
@@ -107,6 +118,26 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         _networkStream.Write(FrameBuffer.Buffer, 0, frameLength);
     }
 
+#if !NETSTANDARD2_0
+    protected override bool IsRequestAuthorized(byte rawFunctionCode)
+    {
+        // Only secure connections carry a session with an authorization callback.
+        if (_session is not ModbusSecureSession session || session.Options.Authorize is null)
+            return true;
+
+        var context = new ModbusAuthorizationContext
+        {
+            Role = session.Role,
+            FunctionCode = (ModbusFunctionCode)rawFunctionCode,
+            UnitIdentifier = UnitIdentifier,
+            ConnectionName = DisplayName,
+            ClientCertificate = session.ClientCertificate
+        };
+
+        return session.Options.Authorize(context);
+    }
+#endif
+
     private async Task<bool> TryReceiveRequestAsync()
     {
         // Whenever the network stream has a read timeout set, a TimeoutException
@@ -125,15 +156,11 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 
         while (true)
         {
-            if (_networkStream.DataAvailable)
-            {
-                partialLength = _networkStream.Read(FrameBuffer.Buffer, 0, FrameBuffer.Buffer.Length);
-            }
-            else
-            {
-                // actually, CancellationToken is ignored - therefore: CancellationToken.Register(() => ...);
-                partialLength = await _networkStream.ReadAsync(FrameBuffer.Buffer, 0, FrameBuffer.Buffer.Length, CancellationToken);
-            }
+            // Note: NetworkStream.DataAvailable cannot be used here because the stream may be an
+            // SslStream (Modbus/TCP Security), which does not expose that property. Always reading
+            // asynchronously works transparently for both the secure and the non-secure case.
+            // Actually, CancellationToken is ignored - therefore: CancellationToken.Register(() => ...);
+            partialLength = await _networkStream.ReadAsync(FrameBuffer.Buffer, 0, FrameBuffer.Buffer.Length, CancellationToken);
 
             if (partialLength > 0)
             {
@@ -200,8 +227,18 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     {
         if (!_disposedValue)
         {
-            if (disposing)                    
+            if (disposing)
+            {
+                // Dispose the (possibly SslStream) transport first, then the TcpClient. Disposing
+                // the SslStream best-effort; the socket close below guarantees resource release.
+                try { _networkStream.Dispose(); }
+                catch { /* ignore */ }
+
                 _tcpClient.Close();
+
+                // For secure connections, release the per-connection client certificate handle.
+                (_session as IDisposable)?.Dispose();
+            }
 
             _disposedValue = true;
         }

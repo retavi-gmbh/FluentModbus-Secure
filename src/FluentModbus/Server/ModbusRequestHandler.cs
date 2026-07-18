@@ -72,7 +72,13 @@ internal abstract class ModbusRequestHandler : IDisposable
 
         FrameBuffer.Writer.Seek(0, SeekOrigin.Begin);
 
-        if (Enum.IsDefined(typeof(ModbusFunctionCode), rawFunctionCode))
+        if (!IsRequestAuthorized(rawFunctionCode))
+        {
+            // Modbus/TCP Security: the client's certificate role is not permitted to invoke this
+            // function code. The spec mandates returning exception code 0x01 (Illegal Function).
+            processingMethod = () => WriteExceptionResponse(rawFunctionCode, ModbusExceptionCode.IllegalFunction);
+        }
+        else if (Enum.IsDefined(typeof(ModbusFunctionCode), rawFunctionCode))
         {
             var functionCode = (ModbusFunctionCode)rawFunctionCode;
 
@@ -125,6 +131,13 @@ internal abstract class ModbusRequestHandler : IDisposable
     }
 
     internal abstract Task ReceiveRequestAsync();
+
+    /// <summary>
+    /// Determines whether the current connection is allowed to invoke the given function code.
+    /// The default implementation always returns <see langword="true"/>. Secure Modbus TCP
+    /// connections override this to enforce certificate-role-based authorization.
+    /// </summary>
+    protected virtual bool IsRequestAuthorized(byte rawFunctionCode) => true;
 
     protected void Start()
     {

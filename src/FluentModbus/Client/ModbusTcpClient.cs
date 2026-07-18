@@ -15,7 +15,7 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
     private readonly object _transactionIdentifierLock;
 
     private (TcpClient Value, bool IsInternal)? _tcpClient;
-    private NetworkStream _networkStream = default!;
+    private Stream _networkStream = default!;
     private ModbusFrameBuffer _frameBuffer = default!;
 
     #endregion
@@ -101,7 +101,7 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
         Connect(parsedRemoteEndpoint!, endianness);
     #endif
     
-    #if NETSTANDARD2_1_OR_GREATER
+    #if !NETSTANDARD2_0
         Connect(parsedRemoteEndpoint, endianness);
     #endif
     }
@@ -154,9 +154,9 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
         Initialize(tcpClient, default, endianness);
     }
 
-    private void Initialize(TcpClient tcpClient, IPEndPoint? remoteEndpoint, ModbusEndianness endianness)
+    private void Initialize(TcpClient tcpClient, IPEndPoint? remoteEndpoint, ModbusEndianness endianness, Func<NetworkStream, Stream>? secureUpgrade = null)
     {
-        base.SwapBytes = BitConverter.IsLittleEndian && endianness == ModbusEndianness.BigEndian || 
+        base.SwapBytes = BitConverter.IsLittleEndian && endianness == ModbusEndianness.BigEndian ||
                         !BitConverter.IsLittleEndian && endianness == ModbusEndianness.LittleEndian;
 
         _frameBuffer = new ModbusFrameBuffer(size: 260);
@@ -170,20 +170,29 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
         if (remoteEndpoint is not null && !tcpClient.ConnectAsync(remoteEndpoint.Address, remoteEndpoint.Port).Wait(ConnectTimeout))
             throw new Exception(ErrorMessage.ModbusClient_TcpConnectTimeout);
 
-        // Why no method signature with NetworkStream only and then set the timeouts 
+        // Why no method signature with NetworkStream only and then set the timeouts
         // in the Connect method like for the RTU client?
         //
         // "If a NetworkStream was associated with a TcpClient, the Close method will
         //  close the TCP connection, but not dispose of the associated TcpClient."
         // -> https://docs.microsoft.com/en-us/dotnet/api/system.net.sockets.networkstream.close?view=net-6.0
 
-        _networkStream = tcpClient.GetStream();
+        var networkStream = tcpClient.GetStream();
 
+        // The timeouts must be set on the raw network stream. A wrapping SslStream forwards
+        // its ReadTimeout/WriteTimeout to this inner stream, so the async transceive loop
+        // keeps working transparently for both the secure and the non-secure case.
         if (isInternal)
         {
-            _networkStream.ReadTimeout = ReadTimeout;
-            _networkStream.WriteTimeout = WriteTimeout;
+            networkStream.ReadTimeout = ReadTimeout;
+            networkStream.WriteTimeout = WriteTimeout;
         }
+
+        // 'secureUpgrade' performs the TLS handshake (Modbus/TCP Security) and returns the
+        // wrapping SslStream. It is null for plain Modbus TCP, in which case the raw stream is used.
+        _networkStream = secureUpgrade is null
+            ? networkStream
+            : secureUpgrade(networkStream);
     }
 
     /// <summary>
