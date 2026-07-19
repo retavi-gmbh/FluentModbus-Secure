@@ -71,7 +71,7 @@ jobs:
         uses: actions/download-artifact@v4.1.7
         with:
           name: artifacts
-          path: artifacts
+          path: artifacts/package/release
 
       - name: GitHub Release
         uses: softprops/action-gh-release@v2
