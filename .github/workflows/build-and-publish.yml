@@ -64,6 +64,7 @@ jobs:
 
     permissions:
       contents: write
+      id-token: write
 
     steps:
 
@@ -79,7 +80,11 @@ jobs:
           generate_release_notes: true
           files: artifacts/package/release/*.nupkg
 
+      - name: NuGet Login (Trusted Publishing / OIDC)
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: db-retavi
+
       - name: Push to NuGet
-        run: dotnet nuget push 'artifacts/package/release/*.nupkg' --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: dotnet nuget push 'artifacts/package/release/*.nupkg' --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
