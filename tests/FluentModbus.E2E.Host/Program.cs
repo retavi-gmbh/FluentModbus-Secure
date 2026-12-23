@@ -73,13 +73,15 @@ static int RunServer(HostOptions options)
 
     var endpoint = new IPEndPoint(IPAddress.Loopback, options.GetInt("port"));
 
+    ModbusTcpServerSecurityOptions? activeSecurityOptions = null;
+
     if (options.Has("plain"))
     {
         server.Start(endpoint);
     }
     else
     {
-        var securityOptions = new ModbusTcpServerSecurityOptions
+        var securityOptions = activeSecurityOptions = new ModbusTcpServerSecurityOptions
         {
             Certificate = LoadPfx(options.Get("pfx")),
             TrustedRootCertificates = LoadPemCollection(options.Get("ca"))
@@ -138,6 +140,12 @@ static int RunServer(HostOptions options)
                     Console.WriteLine("OK");
                     break;
                 }
+
+                // replaces the revocation lists while the server runs
+                case "reload-crl":
+                    activeSecurityOptions!.RevocationLists = HostSecurity.LoadRevocationLists(parts[1]);
+                    Console.WriteLine("OK");
+                    break;
 
                 // what the library has logged so far, for assertions on the audit entries
                 case "log":

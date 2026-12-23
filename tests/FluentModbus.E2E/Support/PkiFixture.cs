@@ -59,6 +59,9 @@ public sealed class PkiFixture : IDisposable
 
     public string Directory { get; }
 
+    /// <summary>A path inside the directory of the fixture.</summary>
+    public string File_(string fileName) => PathOf(fileName);
+
     public X509Certificate2 Root { get; }
 
     public X509Certificate2 OtherRoot { get; }

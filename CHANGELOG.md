@@ -17,6 +17,14 @@
   (`ModbusSecurityEventIds`): failed handshake, established connection with subject, thumbprint
   and role, denied request, handshake limit reached, expired session.
 
+- Modbus/TCP Security: offline revocation check. `RevocationMode = ModbusRevocationMode.Offline`
+  checks the peer's certificate chain against revocation lists the application provides
+  (`RevocationLists`, `ModbusCertificateRevocationList.Load`), without network access. Without a
+  valid, current list of every CA in the chain the certificate is rejected. net8.0 only.
+  `CheckCertificateRevocation` is obsolete; use `RevocationMode`.
+- Modbus/TCP Security: when the built-in validation rejects a certificate, the reason is part of
+  the exception (client) and of the log entry (server).
+
 ### Security fixes
 - Server: FC 16 and FC 23 took the amount of data to write from the byte count field while the
   request validator and the bounds check looked at the quantity field. A request with a small
@@ -50,6 +58,7 @@
   optionally after `MaxSessionLifetime`. Before, a certificate was only checked at the handshake.
 
 ### Bug fixes
+- Server: `StartSecure` with invalid options no longer leaves a listener behind that holds the port.
 - Server: a failed accept no longer ends the accept loop; before, the server stayed up but took
   no new connections. Loops of an earlier `Start` end reliably when the server is started again.
 - Server: `Stop()` removes the closed connections, so `ConnectionCount` is zero afterwards.

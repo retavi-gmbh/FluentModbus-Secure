@@ -86,6 +86,19 @@ internal static class ModbusTls
 #if !NET8_0_OR_GREATER
         if (options.IntermediateCertificates is { Count: > 0 })
             throw new PlatformNotSupportedException("Sending intermediate certificates requires the net8.0 build of this library.");
+
+        if (options.RevocationMode == ModbusRevocationMode.Offline)
+            throw new PlatformNotSupportedException("The offline revocation check requires the net8.0 build of this library.");
+#else
+        if (options.RevocationMode == ModbusRevocationMode.Offline)
+        {
+            // The offline check is part of the built-in validation against the trusted certificates.
+            if (options.RemoteCertificateValidationCallback is not null || options.TrustedRootCertificates is not { Count: > 0 })
+                throw new ArgumentException($"The offline revocation check requires {nameof(ModbusTcpSecurityOptions.TrustedRootCertificates)} and cannot be combined with a custom validation callback.", nameof(options));
+
+            if (options.RevocationLists is null)
+                throw new ArgumentException($"The offline revocation check requires {nameof(ModbusTcpSecurityOptions.RevocationLists)}.", nameof(options));
+        }
 #endif
     }
 
@@ -95,20 +108,20 @@ internal static class ModbusTls
     /// against exactly those (typical for private-CA Modbus deployments). If neither is set,
     /// <see langword="null"/> is returned so the operating system's default validation applies.
     /// </summary>
-    /// <param name="userCallback">The callback of the application; replaces the built-in validation.</param>
-    /// <param name="trustedRoots">The certificates a valid chain must contain.</param>
-    /// <param name="checkRevocation">Whether revocation is checked online.</param>
+    /// <param name="options">The options of the validating side.</param>
     /// <param name="requireNameMatch">When true, a certificate name mismatch is also rejected (server-name validation on the client).</param>
     /// <param name="requiredUsage">The extended key usage the peer certificate must be valid for.</param>
+    /// <param name="rejection">Receives the reason when the built-in validation rejects a certificate.</param>
     public static RemoteCertificateValidationCallback? BuildValidationCallback(
-        RemoteCertificateValidationCallback? userCallback,
-        X509Certificate2Collection? trustedRoots,
-        bool checkRevocation,
+        ModbusTcpSecurityOptions options,
         bool requireNameMatch,
-        string requiredUsage)
+        string requiredUsage,
+        RejectionReason rejection)
     {
-        if (userCallback is not null)
-            return userCallback;
+        if (options.RemoteCertificateValidationCallback is not null)
+            return options.RemoteCertificateValidationCallback;
+
+        var trustedRoots = options.TrustedRootCertificates;
 
         if (trustedRoots is null || trustedRoots.Count == 0)
             return null;
@@ -116,16 +129,17 @@ internal static class ModbusTls
         return (sender, certificate, chain, sslPolicyErrors) =>
         {
             if (certificate is null)
-                return false;
+                return rejection.Set("the peer presented no certificate");
 
             // Server-name validation (the subject alternative name must match the target host).
             if (requireNameMatch && (sslPolicyErrors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
-                return false;
+                return rejection.Set("the name in the certificate does not match the host the client connects to");
 
             using var customChain = new X509Chain();
             var policy = customChain.ChainPolicy;
 
-            policy.RevocationMode = checkRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
+            // The offline check against the application's lists follows below.
+            policy.RevocationMode = options.RevocationMode == ModbusRevocationMode.Online ? X509RevocationMode.Online : X509RevocationMode.NoCheck;
 
             // The trusted certificates are not in the system store, so the "unknown authority"
             // error is expected; that the chain contains a trusted certificate is verified below.
@@ -152,20 +166,53 @@ internal static class ModbusTls
             try
             {
                 if (!customChain.Build(peerCertificate))
-                    return false;
+                {
+                    var status = string.Join(", ", customChain.ChainStatus.Select(entry => entry.Status.ToString()).Distinct());
+                    return rejection.Set($"the certificate '{peerCertificate.Subject}' is not valid: {status}");
+                }
 
                 // Every link of the built chain is signature-checked, so the chain is anchored if
                 // any of its certificates is one of the trusted ones.
-                foreach (var element in customChain.ChainElements)
+                var anchorIndex = -1;
+
+                for (var i = 0; i < customChain.ChainElements.Count && anchorIndex < 0; i++)
                 {
                     foreach (var trusted in trustedRoots)
                     {
-                        if (trusted.RawData.AsSpan().SequenceEqual(element.Certificate.RawData))
-                            return true;
+                        if (trusted.RawData.AsSpan().SequenceEqual(customChain.ChainElements[i].Certificate.RawData))
+                        {
+                            anchorIndex = i;
+                            break;
+                        }
                     }
                 }
 
-                return false;
+                if (anchorIndex < 0)
+                    return rejection.Set($"the certificate '{peerCertificate.Subject}' was not issued by a trusted CA");
+
+#if NET8_0_OR_GREATER
+                if (options.RevocationMode == ModbusRevocationMode.Offline)
+                {
+                    var lists = options.RevocationLists ?? Array.Empty<ModbusCertificateRevocationList>();
+                    var now = DateTimeOffset.UtcNow;
+
+                    // every certificate below the trusted one, each against the list of its issuer
+                    for (var i = 0; i < anchorIndex; i++)
+                    {
+                        var reason = ModbusCertificateRevocationList.Check(
+                            lists,
+                            customChain.ChainElements[i].Certificate,
+                            customChain.ChainElements[i + 1].Certificate,
+                            options.AllowExpiredRevocationLists,
+                            now);
+
+                        if (reason is not null)
+                            return rejection.Set(reason);
+                    }
+                }
+#endif
+
+                return true;
             }
             finally
             {
@@ -176,18 +223,26 @@ internal static class ModbusTls
         };
     }
 
+    /// <summary>Carries the reason of a rejected certificate out of the validation callback.</summary>
+    public sealed class RejectionReason
+    {
+        public string? Value { get; private set; }
+
+        public bool Set(string reason)
+        {
+            Value = reason;
+            return false;
+        }
+    }
+
     /// <summary>
     /// Wraps the given network stream in a client-side <see cref="SslStream"/> and performs the
     /// TLS handshake (blocking, matching the synchronous client connect flow).
     /// </summary>
     public static Stream UpgradeClient(NetworkStream innerStream, ModbusTcpClientSecurityOptions options, string targetHost)
     {
-        var validationCallback = BuildValidationCallback(
-            options.RemoteCertificateValidationCallback,
-            options.TrustedRootCertificates,
-            options.CheckCertificateRevocation,
-            options.ValidateServerName,
-            ServerAuthenticationOid);
+        var rejection = new RejectionReason();
+        var validationCallback = BuildValidationCallback(options, options.ValidateServerName, ServerAuthenticationOid, rejection);
 
         var sslStream = new SslStream(innerStream, leaveInnerStreamOpen: false, validationCallback);
 
@@ -195,7 +250,7 @@ internal static class ModbusTls
         {
             TargetHost = options.TargetHost ?? targetHost,
             EnabledSslProtocols = options.SslProtocols,
-            CertificateRevocationCheckMode = options.CheckCertificateRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
+            CertificateRevocationCheckMode = options.RevocationMode == ModbusRevocationMode.Online ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
 
             // the server must ask for the client certificate in the initial handshake
             AllowRenegotiation = false
@@ -218,6 +273,11 @@ internal static class ModbusTls
             // Bound the handshake with a cancellation token so a stalled server cannot block forever.
             using var timeoutCts = new CancellationTokenSource(options.HandshakeTimeout);
             sslStream.AuthenticateAsClientAsync(authOptions, timeoutCts.Token).GetAwaiter().GetResult();
+        }
+        catch (AuthenticationException ex) when (rejection.Value is not null)
+        {
+            sslStream.Dispose();
+            throw new AuthenticationException($"The server certificate was rejected: {rejection.Value}.", ex);
         }
         catch
         {
@@ -248,12 +308,8 @@ internal static class ModbusTls
     /// </summary>
     public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options, object? serverContext, ILogger logger, CancellationToken cancellationToken)
     {
-        var validationCallback = BuildValidationCallback(
-            options.RemoteCertificateValidationCallback,
-            options.TrustedRootCertificates,
-            options.CheckCertificateRevocation,
-            requireNameMatch: false,
-            ClientAuthenticationOid);
+        var rejection = new RejectionReason();
+        var validationCallback = BuildValidationCallback(options, requireNameMatch: false, ClientAuthenticationOid, rejection);
 
         var sslStream = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false, validationCallback);
 
@@ -263,7 +319,7 @@ internal static class ModbusTls
         {
             ClientCertificateRequired = options.RequireClientCertificate,
             EnabledSslProtocols = options.SslProtocols,
-            CertificateRevocationCheckMode = options.CheckCertificateRevocation ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
+            CertificateRevocationCheckMode = options.RevocationMode == ModbusRevocationMode.Online ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
             AllowRenegotiation = false
         };
 
@@ -312,12 +368,17 @@ internal static class ModbusTls
 
             return (sslStream, session);
         }
-        catch
+        catch (Exception ex)
         {
             // Dispose everything on any failure (handshake abort/timeout or role extraction), so the
             // SslStream and the per-connection certificate copy never leak.
             clientCertificate?.Dispose();
             sslStream.Dispose();
+
+            // name the reason of the built-in validation, for the log of the server
+            if (ex is AuthenticationException && rejection.Value is not null)
+                throw new AuthenticationException($"The client certificate was rejected: {rejection.Value}.", ex);
+
             throw;
         }
     }

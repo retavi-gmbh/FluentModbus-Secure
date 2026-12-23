@@ -37,7 +37,23 @@ public partial class ModbusTcpServer
     /// <param name="securityOptions">The TLS options (server certificate, trusted client roots, authorization callback, ...).</param>
     public void StartSecure(IPEndPoint localEndpoint, ModbusTcpServerSecurityOptions securityOptions)
     {
-        StartSecure(new DefaultTcpClientProvider(localEndpoint), securityOptions);
+        if (securityOptions is null)
+            throw new ArgumentNullException(nameof(securityOptions));
+
+        // before the listener is opened: with invalid options it would stay behind and hold the port
+        ModbusTls.ValidateServerOptions(securityOptions);
+
+        var tcpClientProvider = new DefaultTcpClientProvider(localEndpoint);
+
+        try
+        {
+            StartSecure(tcpClientProvider, securityOptions);
+        }
+        catch
+        {
+            tcpClientProvider.Dispose();
+            throw;
+        }
     }
 
     /// <summary>

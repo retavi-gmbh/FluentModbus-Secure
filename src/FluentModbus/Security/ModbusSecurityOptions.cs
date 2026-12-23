@@ -44,11 +44,41 @@ public abstract class ModbusTcpSecurityOptions
     public X509Certificate2Collection? IntermediateCertificates { get; set; }
 
     /// <summary>
-    /// Whether the peer certificate's revocation status is checked online. Default is
-    /// <see langword="false"/> because many OT networks have no internet access and online checks
-    /// can be a denial-of-service vector.
+    /// How the revocation status of the peer certificate is checked. Default is
+    /// <see cref="ModbusRevocationMode.NoCheck"/>.
     /// </summary>
-    public bool CheckCertificateRevocation { get; set; } = false;
+    public ModbusRevocationMode RevocationMode { get; set; } = ModbusRevocationMode.NoCheck;
+
+    /// <summary>
+    /// Whether the peer certificate's revocation status is checked online. Shorthand for setting
+    /// <see cref="RevocationMode"/> to <see cref="ModbusRevocationMode.Online"/> or
+    /// <see cref="ModbusRevocationMode.NoCheck"/>.
+    /// </summary>
+    [Obsolete("Use RevocationMode instead.")]
+    public bool CheckCertificateRevocation
+    {
+        get => RevocationMode == ModbusRevocationMode.Online;
+        set => RevocationMode = value ? ModbusRevocationMode.Online : ModbusRevocationMode.NoCheck;
+    }
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// The revocation lists for <see cref="ModbusRevocationMode.Offline"/>. A list is needed for
+    /// every CA that issued a certificate of the peer's chain below the trusted certificate (for a
+    /// certificate issued by the root directly: the list of the root). To update the lists while
+    /// the server runs, assign a new collection; it is used from the next handshake on. Only
+    /// available on net8.0.
+    /// </summary>
+    public IReadOnlyCollection<ModbusCertificateRevocationList>? RevocationLists { get; set; }
+#endif
+
+    /// <summary>
+    /// For <see cref="ModbusRevocationMode.Offline"/>: whether a revocation list is still used
+    /// after its "next update" time has passed. Default is <see langword="false"/>: without a
+    /// current list the certificate is rejected. Turning this on keeps the system available when
+    /// new lists do not arrive, at the price of missing revocations published since.
+    /// </summary>
+    public bool AllowExpiredRevocationLists { get; set; } = false;
 
     /// <summary>
     /// An optional custom peer-certificate validation callback. When set, it fully replaces the
@@ -70,6 +100,31 @@ public abstract class ModbusTcpSecurityOptions
     /// Default is <see langword="false"/> (the operating system chooses the cipher suites).
     /// </summary>
     public bool EnforceSpecCipherSuites { get; set; } = false;
+}
+
+/// <summary>
+/// How the revocation status of a peer certificate is checked.
+/// </summary>
+public enum ModbusRevocationMode
+{
+    /// <summary>
+    /// Revocation is not checked. A compromised certificate stays usable until it expires.
+    /// </summary>
+    NoCheck = 0,
+
+    /// <summary>
+    /// The operating system fetches revocation information from the address named in the
+    /// certificate (CRL distribution point or OCSP). If it cannot be reached, the certificate is
+    /// rejected. Many OT networks cannot reach these addresses.
+    /// </summary>
+    Online = 1,
+
+    /// <summary>
+    /// The certificate chain is checked against the revocation lists the application provides in
+    /// <c>RevocationLists</c>; nothing is fetched from the network. Requires
+    /// <see cref="ModbusTcpSecurityOptions.TrustedRootCertificates"/> and the net8.0 build.
+    /// </summary>
+    Offline = 2
 }
 
 /// <summary>

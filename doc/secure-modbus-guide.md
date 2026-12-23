@@ -72,7 +72,7 @@ If the client is not allowed to do something, the call throws a `ModbusException
 - `DenyByDefault` (server) – reject clients with no role and require an `Authorize` callback (default: true).
 - `UseSystemTrustStore` (server) – validate client certificates against the operating system's store when no `TrustedRootCertificates` are set (default: false; the server refuses to start without a trust decision).
 - `IntermediateCertificates` – intermediate CA certificates to send along with your own certificate (net8.0 only).
-- `CheckCertificateRevocation` – check if a certificate was revoked (default: false).
+- `RevocationMode` – whether and how revoked certificates are detected: `NoCheck` (default), `Online` or `Offline` with `RevocationLists` (see "Revoked certificates").
 - `HandshakeTimeout` – abort a stalled TLS handshake (default: 10 seconds).
 - `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (server) – how many handshakes may run at the same time, in total and per remote address (default: 32 and 4).
 - `MaxSessionLifetime` (server) – close a connection after this time, so the client has to present a valid certificate again (default: no limit; a connection always ends when the client certificate expires).
@@ -116,6 +116,39 @@ fixed event identifiers (`ModbusSecurityEventIds`):
 | 8022 | Warning | Request denied by the authorization (at most one entry per connection every 10 seconds) |
 | 8023 | Warning | Connection closed before the handshake because a limit was reached |
 | 8024 | Information | Connection closed because the certificate expired or the session lifetime ended |
+
+### Revoked certificates
+
+A certificate that was lost or stolen stays valid until it expires, unless the peer checks for
+revocation. There are three modes:
+
+- `NoCheck` (default) – no check.
+- `Online` – the operating system fetches the revocation information from the address named in the
+  certificate. If that address cannot be reached, the certificate is rejected. Most OT networks
+  cannot reach it.
+- `Offline` – the application provides the revocation lists (CRLs) of its CAs; nothing is fetched
+  from the network (net8.0 only, requires `TrustedRootCertificates`):
+
+```csharp
+options.RevocationMode = ModbusRevocationMode.Offline;
+options.RevocationLists = new[]
+{
+    ModbusCertificateRevocationList.LoadFromFile("root-ca.crl"),      // DER or PEM
+    ModbusCertificateRevocationList.LoadFromFile("issuing-ca.crl")
+};
+```
+
+Rules of the offline check:
+
+- A list is needed for every CA that issued a certificate of the chain below the trusted
+  certificate. If one is missing, has an invalid signature or has passed its "next update" time,
+  the certificate is rejected. `AllowExpiredRevocationLists = true` keeps using an outdated list.
+- To update the lists while the server runs, assign a new collection to `RevocationLists`. It
+  applies to new connections. Connections that already exist are not closed; set
+  `MaxSessionLifetime` so that every client has to pass the check again after that time.
+- Delta lists, partitioned lists (issuing distribution point) and lists signed by another key than
+  the CA's (indirect CRLs) are not supported and count as missing. Signatures: RSA (PKCS#1 v1.5)
+  and ECDSA with SHA-256/384/512.
 
 ### What a certificate must contain
 
@@ -198,7 +231,7 @@ Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 - `DenyByDefault` (Server) – Clients ohne Rolle ablehnen und einen `Authorize`-Callback verlangen (Standard: true).
 - `UseSystemTrustStore` (Server) – Client-Zertifikate gegen den Speicher des Betriebssystems prüfen, wenn keine `TrustedRootCertificates` gesetzt sind (Standard: false; ohne Vertrauensentscheidung startet der Server nicht).
 - `IntermediateCertificates` – Zwischen-CA-Zertifikate, die zusammen mit dem eigenen Zertifikat gesendet werden (nur net8.0).
-- `CheckCertificateRevocation` – prüfen, ob ein Zertifikat gesperrt wurde (Standard: false).
+- `RevocationMode` – ob und wie gesperrte Zertifikate erkannt werden: `NoCheck` (Standard), `Online` oder `Offline` mit `RevocationLists` (siehe „Gesperrte Zertifikate").
 - `HandshakeTimeout` – hängenden TLS-Handshake abbrechen (Standard: 10 Sekunden).
 - `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (Server) – wie viele Handshakes gleichzeitig laufen dürfen, insgesamt und je Gegenadresse (Standard: 32 und 4).
 - `MaxSessionLifetime` (Server) – Verbindung nach dieser Zeit schließen, damit der Client erneut ein gültiges Zertifikat vorlegen muss (Standard: keine Grenze; eine Verbindung endet immer, wenn das Client-Zertifikat abläuft).
@@ -242,6 +275,40 @@ Sicherheitsrelevante Einträge tragen feste Ereigniskennungen (`ModbusSecurityEv
 | 8022 | Warning | Anfrage von der Autorisierung abgelehnt (höchstens ein Eintrag je Verbindung alle 10 Sekunden) |
 | 8023 | Warning | Verbindung vor dem Handshake geschlossen, weil eine Grenze erreicht war |
 | 8024 | Information | Verbindung geschlossen, weil das Zertifikat abgelaufen oder die Sitzungsdauer erreicht ist |
+
+### Gesperrte Zertifikate
+
+Ein verlorenes oder gestohlenes Zertifikat bleibt bis zu seinem Ablauf gültig, solange die
+Gegenstelle nicht auf Sperrung prüft. Es gibt drei Betriebsarten:
+
+- `NoCheck` (Standard) – keine Prüfung.
+- `Online` – das Betriebssystem holt die Sperrinformation von der Adresse, die im Zertifikat steht.
+  Ist sie nicht erreichbar, wird das Zertifikat abgelehnt. Aus den meisten OT-Netzen ist sie nicht
+  erreichbar.
+- `Offline` – die Anwendung liefert die Sperrlisten (CRLs) ihrer CAs; es wird nichts aus dem Netz
+  geholt (nur net8.0, setzt `TrustedRootCertificates` voraus):
+
+```csharp
+options.RevocationMode = ModbusRevocationMode.Offline;
+options.RevocationLists = new[]
+{
+    ModbusCertificateRevocationList.LoadFromFile("root-ca.crl"),      // DER oder PEM
+    ModbusCertificateRevocationList.LoadFromFile("issuing-ca.crl")
+};
+```
+
+Regeln der Offline-Prüfung:
+
+- Für jede CA, die ein Zertifikat der Kette unterhalb des vertrauten Zertifikats ausgestellt hat,
+  wird eine Liste gebraucht. Fehlt eine, ist ihre Signatur ungültig oder ihr „Next Update"
+  überschritten, wird das Zertifikat abgelehnt. Mit `AllowExpiredRevocationLists = true` wird eine
+  veraltete Liste weiterverwendet.
+- Um die Listen im laufenden Betrieb zu erneuern, wird `RevocationLists` eine neue Sammlung
+  zugewiesen. Sie gilt für neue Verbindungen. Bestehende Verbindungen werden nicht geschlossen;
+  mit `MaxSessionLifetime` muss jeder Client nach dieser Zeit erneut durch die Prüfung.
+- Delta-Listen, partitionierte Listen (Issuing Distribution Point) und Listen, die mit einem anderen
+  Schlüssel als dem der CA signiert sind (indirekte CRLs), werden nicht unterstützt und gelten als
+  fehlend. Signaturen: RSA (PKCS#1 v1.5) und ECDSA mit SHA-256/384/512.
 
 ### Was ein Zertifikat enthalten muss
 

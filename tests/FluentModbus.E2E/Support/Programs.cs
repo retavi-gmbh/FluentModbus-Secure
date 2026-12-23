@@ -3,6 +3,26 @@ namespace FluentModbus.E2E;
 /// <summary>Starts the programs taking part in an end-to-end test.</summary>
 internal static class Programs
 {
+    /// <summary>
+    /// Returns the log of a host server once it matches the pattern. A rejected handshake is
+    /// logged after the client has already seen its connection fail, so the entry may not be
+    /// there yet when the client returns. Gives the log as it is after the timeout.
+    /// </summary>
+    public static string WaitForLog(ManagedProcess server, string pattern, int timeoutMilliseconds = 5000)
+    {
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        while (true)
+        {
+            var log = server.Command("log");
+
+            if (System.Text.RegularExpressions.Regex.IsMatch(log, pattern) || stopwatch.ElapsedMilliseconds > timeoutMilliseconds)
+                return log;
+
+            Thread.Sleep(50);
+        }
+    }
+
     public static ManagedProcess StartHost(string mode, int port, params string[] arguments)
     {
         var all = new List<string> { E2EEnvironment.HostAssembly, mode, "--port", port.ToString() };

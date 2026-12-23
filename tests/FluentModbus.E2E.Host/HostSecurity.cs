@@ -27,6 +27,8 @@ internal static class HostSecurity
         if (options.TryGetInt("max-pending-handshakes-per-address", out var perAddress))
             securityOptions.MaxPendingHandshakesPerAddress = perAddress;
 
+        ApplyRevocationOptions(securityOptions, options);
+
         if (options.Has("no-client-certificate"))
             securityOptions.RequireClientCertificate = false;
 
@@ -62,6 +64,8 @@ internal static class HostSecurity
 
     public static void ApplyClientOptions(ModbusTcpClientSecurityOptions securityOptions, HostOptions options)
     {
+        ApplyRevocationOptions(securityOptions, options);
+
         if (options.Has("no-server-name-check"))
             securityOptions.ValidateServerName = false;
 
@@ -71,6 +75,20 @@ internal static class HostSecurity
         if (options.Has("tls12-only"))
             securityOptions.SslProtocols = SslProtocols.Tls12;
     }
+
+    // --crl <file>[,<file>...] turns the offline revocation check on
+    private static void ApplyRevocationOptions(ModbusTcpSecurityOptions securityOptions, HostOptions options)
+    {
+        if (!options.Has("crl"))
+            return;
+
+        securityOptions.RevocationMode = ModbusRevocationMode.Offline;
+        securityOptions.RevocationLists = LoadRevocationLists(options.Get("crl"));
+        securityOptions.AllowExpiredRevocationLists = options.Has("allow-expired-crl");
+    }
+
+    public static ModbusCertificateRevocationList[] LoadRevocationLists(string paths)
+        => paths.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(ModbusCertificateRevocationList.LoadFromFile).ToArray();
 
     private static X509Certificate2Collection LoadPem(string path)
     {

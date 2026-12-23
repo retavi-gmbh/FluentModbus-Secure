@@ -140,7 +140,7 @@ public class ForeignClientTests : IClassFixture<PkiFixture>
         Programs.RunPymodbusClient(_pki, port, "reader", "write:5:1", "write:6:1", "write:7:1");
         Programs.RunPymodbusClient(_pki, port, "rogue", "read:10:1");
 
-        var log = server.Command("log");
+        var log = Programs.WaitForLog(server, @"\[8020\]");
 
         // 8021: connection established, with the identity of the client
         Assert.Matches(@"\[Information\] \[8021\] Secure connection established: client 127\.0\.0\.1:\d+, subject CN=reader-client, thumbprint [0-9A-F]{40}, role reader", log);
@@ -148,9 +148,9 @@ public class ForeignClientTests : IClassFixture<PkiFixture>
         // 8022: request denied, once for the three denied writes of the connection
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(log, @"\[Warning\] \[8022\] Request denied: function code 6, unit 1, client 127\.0\.0\.1:\d+, subject CN=reader-client, role reader"));
 
-        // 8020: the client of the unknown CA never got a connection
-        Assert.Matches(@"\[Warning\] \[8020\] TLS handshake with 127\.0\.0\.1 failed", log);
-        Assert.DoesNotContain("rogue-client", log);
+        // 8020: the client of the unknown CA never got a connection, and the entry says why
+        Assert.Matches(@"\[Warning\] \[8020\] TLS handshake with 127\.0\.0\.1 failed: .*'CN=rogue-client' was not issued by a trusted CA", log);
+        Assert.DoesNotMatch(@"\[8021\][^|]*rogue-client", log);
     }
 
     [SkippableFact]
