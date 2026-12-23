@@ -56,7 +56,12 @@ public partial class ModbusTcpServer
 
         var serverContext = ModbusTls.CreateServerContext(securityOptions);
 
-        Start(tcpClientProvider, leaveOpen, tcpClient => ModbusTls.UpgradeServerAsync(tcpClient, securityOptions, serverContext));
+        Start(
+            tcpClientProvider,
+            leaveOpen,
+            (tcpClient, cancellationToken) => ModbusTls.UpgradeServerAsync(tcpClient, securityOptions, serverContext, cancellationToken),
+            securityOptions.MaxPendingHandshakes,
+            securityOptions.MaxPendingHandshakesPerAddress);
     }
 }
 #endif

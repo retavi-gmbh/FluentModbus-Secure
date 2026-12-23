@@ -14,7 +14,24 @@ internal sealed class ModbusSecureSession : IDisposable
         Options = options;
         Role = role;
         ClientCertificate = clientCertificate;
+
+        // The certificate was valid at the handshake. The session ends when the certificate
+        // expires, or earlier if the application limits the lifetime of a session.
+        DateTime? expiresAt = clientCertificate?.NotAfter.ToUniversalTime();
+
+        if (options.MaxSessionLifetime is { } lifetime)
+        {
+            var lifetimeEnd = DateTime.UtcNow + lifetime;
+
+            if (expiresAt is null || lifetimeEnd < expiresAt)
+                expiresAt = lifetimeEnd;
+        }
+
+        ExpiresAtUtc = expiresAt;
     }
+
+    /// <summary>The moment this session ends, or <see langword="null"/> if it has no end.</summary>
+    public DateTime? ExpiresAtUtc { get; }
 
     public ModbusTcpServerSecurityOptions Options { get; }
 

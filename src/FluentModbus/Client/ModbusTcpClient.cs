@@ -201,8 +201,18 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
     public void Disconnect()
     {
         if (_tcpClient.HasValue && _tcpClient.Value.IsInternal)
+        {
+            // A TLS stream is closed first: that announces the end of the connection to the
+            // server (close_notify) and releases the TLS state right away.
+            if (_networkStream is System.Net.Security.SslStream sslStream)
+            {
+                try { sslStream.Dispose(); }
+                catch { /* the connection is already broken */ }
+            }
+
             _tcpClient.Value.Value.Close();
-            
+        }
+
         _frameBuffer?.Dispose();
 
         // workaround for https://github.com/Apollo3zehn/FluentModbus/issues/44#issuecomment-747321152

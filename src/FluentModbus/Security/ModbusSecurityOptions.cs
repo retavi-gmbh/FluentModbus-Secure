@@ -122,6 +122,27 @@ public sealed class ModbusTcpServerSecurityOptions : ModbusTcpSecurityOptions
     public bool UseSystemTrustStore { get; set; } = false;
 
     /// <summary>
+    /// The maximum time a secure connection may stay open, or <see langword="null"/> (default) for
+    /// no limit. A client must then reconnect, and with that present a certificate that is still
+    /// valid and - if revocation checking is on - not revoked. Independent of this setting a
+    /// connection is closed when the client certificate expires.
+    /// </summary>
+    public TimeSpan? MaxSessionLifetime { get; set; }
+
+    /// <summary>
+    /// The maximum number of TLS handshakes that may be in progress at the same time; further
+    /// connections are closed immediately. A handshake is work the server does for a peer that has
+    /// not proven anything yet. Zero means no limit. Default is 32.
+    /// </summary>
+    public int MaxPendingHandshakes { get; set; } = 32;
+
+    /// <summary>
+    /// The maximum number of TLS handshakes in progress per remote IP address, so that a single
+    /// host cannot use up <see cref="MaxPendingHandshakes"/>. Zero means no limit. Default is 4.
+    /// </summary>
+    public int MaxPendingHandshakesPerAddress { get; set; } = 4;
+
+    /// <summary>
     /// An optional role-based authorization callback. It receives the authenticated client's role
     /// (from the certificate role extension) together with the requested function code and returns
     /// <see langword="true"/> to allow the request or <see langword="false"/> to reject it with the

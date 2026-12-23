@@ -32,7 +32,20 @@
 - Modbus/TCP Security: only TLS 1.2 and TLS 1.3 can be enabled, renegotiation is turned off, and a
   certificate without its private key is reported when the connection is set up.
 
+- Modbus/TCP Security, server: a connection whose TLS handshake finished after `Stop()` was still
+  served, without any timeout. `Stop()` now ends handshakes in progress and no connection can be
+  added afterwards.
+- Modbus/TCP Security, server: TLS handshakes in progress are limited in total and per remote
+  address (`MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress`), so that connections which
+  never finish the handshake cannot occupy the server.
+- Modbus/TCP Security, server: a connection is closed when the client certificate expires, and
+  optionally after `MaxSessionLifetime`. Before, a certificate was only checked at the handshake.
+
 ### Bug fixes
+- Server: a failed accept no longer ends the accept loop; before, the server stayed up but took
+  no new connections. Loops of an earlier `Start` end reliably when the server is started again.
+- Server: `Stop()` removes the closed connections, so `ConnectionCount` is zero afterwards.
+- Client: `Disconnect()` closes the TLS stream, which tells the server that the connection ends.
 - Modbus/TCP Security: intermediate certificates sent by the peer are used to build its chain, and
   `IntermediateCertificates` sends the own chain (net8.0). Certificates issued by an intermediate CA
   could not be used before.

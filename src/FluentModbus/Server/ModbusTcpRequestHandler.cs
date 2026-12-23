@@ -16,6 +16,9 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     // authorization override which is compiled for netstandard2.1 and net8.0.
     private readonly object? _session;
 
+    // The moment the secure session ends, if it has an end.
+    private readonly DateTime? _sessionExpiresAtUtc;
+
     // 7 byte MBAP header + 253 byte PDU
     private const int MaxFrameLength = 260;
     private const int MbapHeaderLength = 7;
@@ -52,6 +55,10 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         _networkStream = networkStream;
         _session = session;
 
+#if !NETSTANDARD2_0
+        _sessionExpiresAtUtc = (session as ModbusSecureSession)?.ExpiresAtUtc;
+#endif
+
         DisplayName = ((IPEndPoint)_tcpClient.Client.RemoteEndPoint).Address.ToString();
         CancellationToken.Register(() => _networkStream.Close());
 
@@ -65,6 +72,12 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     public override string DisplayName { get; }
 
     protected override bool IsResponseRequired => true;
+
+    /// <summary>
+    /// Whether the secure session of this connection has ended (client certificate expired or
+    /// maximum lifetime reached). Always <see langword="false"/> for plain Modbus TCP.
+    /// </summary>
+    public bool IsSessionExpired => _sessionExpiresAtUtc is { } expiresAt && DateTime.UtcNow >= expiresAt;
 
     protected override int RequestEnd => Length;
 
@@ -143,6 +156,11 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
             return true;
 
         var options = session.Options;
+
+        // The connection is closed shortly after the session has ended; until then no request
+        // is served anymore.
+        if (IsSessionExpired)
+            return false;
 
         // In deny-by-default mode a client without a role (NULL role) is always rejected.
         if (options.DenyByDefault && session.Role is null)

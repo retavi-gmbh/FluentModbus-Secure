@@ -128,6 +128,83 @@ public class HostToHostTests : IClassFixture<PkiFixture>
     }
 
     [Fact]
+    public void StoppedServer_NoLongerAnswers()
+    {
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+        using var client = Programs.StartClient(_pki, port, "operator");
+
+        Assert.Equal("READY", client.ExpectLine());
+        Assert.Equal("OK 4711", client.Command("read 10 1"));
+
+        Assert.Equal("OK", server.Command("stop"));
+        Assert.Equal("OK 0", server.Command("connections"));
+
+        Assert.StartsWith("ERR", client.Command("write 5 1234"));
+        Assert.Equal("OK 0", server.Command("dump 5 1"));
+    }
+
+    [Fact]
+    public void SessionLifetime_ForcesTheClientToReconnect()
+    {
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--max-session-seconds", "2");
+
+        using (var client = Programs.StartClient(_pki, port, "operator"))
+        {
+            Assert.Equal("READY", client.ExpectLine());
+            Assert.Equal("OK 4711", client.Command("read 10 1"));
+
+            Thread.Sleep(3500);
+
+            Assert.StartsWith("ERR", client.Command("read 10 1"));
+        }
+
+        using (var client = Programs.StartClient(_pki, port, "operator"))
+        {
+            Assert.Equal("READY", client.ExpectLine());
+            Assert.Equal("OK 4711", client.Command("read 10 1"));
+        }
+    }
+
+    [Fact]
+    public void ConnectionsThatNeverStartTheHandshake_DoNotBlockTheServerForLong()
+    {
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--handshake-timeout-seconds", "2", "--max-pending-handshakes-per-address", "3");
+
+        // three connections from this host that send nothing
+        var idle = Enumerable.Range(0, 3).Select(_ =>
+        {
+            var tcpClient = new System.Net.Sockets.TcpClient();
+            tcpClient.Connect(System.Net.IPAddress.Loopback, port);
+            return tcpClient;
+        }).ToList();
+
+        try
+        {
+            Thread.Sleep(300);
+
+            // while they hold the handshake slots of this address, a client from here is turned away
+            using (var client = Programs.StartClient(_pki, port, "operator"))
+                Assert.StartsWith("CONNECT-ERR", client.ExpectLine());
+
+            // after the handshake timeout the slots are free again
+            Thread.Sleep(2500);
+
+            using (var client = Programs.StartClient(_pki, port, "operator"))
+            {
+                Assert.Equal("READY", client.ExpectLine());
+                Assert.Equal("OK 4711", client.Command("read 10 1"));
+            }
+        }
+        finally
+        {
+            idle.ForEach(tcpClient => tcpClient.Dispose());
+        }
+    }
+
+    [Fact]
     public void ServerRestart_ClientReconnects()
     {
         var port = E2EEnvironment.GetFreePort();

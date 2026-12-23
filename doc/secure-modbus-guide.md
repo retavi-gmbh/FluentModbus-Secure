@@ -74,6 +74,8 @@ If the client is not allowed to do something, the call throws a `ModbusException
 - `IntermediateCertificates` – intermediate CA certificates to send along with your own certificate (net8.0 only).
 - `CheckCertificateRevocation` – check if a certificate was revoked (default: false).
 - `HandshakeTimeout` – abort a stalled TLS handshake (default: 10 seconds).
+- `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (server) – how many handshakes may run at the same time, in total and per remote address (default: 32 and 4).
+- `MaxSessionLifetime` (server) – close a connection after this time, so the client has to present a valid certificate again (default: no limit; a connection always ends when the client certificate expires).
 - `EnforceSpecCipherSuites` – limit to modern, spec-compliant cipher suites (net8.0 + non-Windows only; default: false).
 - `TargetHost` (client) – host name for the TLS check.
 - `ValidateServerName` (client) – require the server certificate name to match `TargetHost`, or the IP address you connect to (default: true).
@@ -162,6 +164,8 @@ Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 - `IntermediateCertificates` – Zwischen-CA-Zertifikate, die zusammen mit dem eigenen Zertifikat gesendet werden (nur net8.0).
 - `CheckCertificateRevocation` – prüfen, ob ein Zertifikat gesperrt wurde (Standard: false).
 - `HandshakeTimeout` – hängenden TLS-Handshake abbrechen (Standard: 10 Sekunden).
+- `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (Server) – wie viele Handshakes gleichzeitig laufen dürfen, insgesamt und je Gegenadresse (Standard: 32 und 4).
+- `MaxSessionLifetime` (Server) – Verbindung nach dieser Zeit schließen, damit der Client erneut ein gültiges Zertifikat vorlegen muss (Standard: keine Grenze; eine Verbindung endet immer, wenn das Client-Zertifikat abläuft).
 - `EnforceSpecCipherSuites` – auf moderne, spec-konforme Cipher-Suites beschränken (nur net8.0 + nicht-Windows; Standard: false).
 - `TargetHost` (Client) – Hostname für die TLS-Prüfung.
 - `ValidateServerName` (Client) – verlangen, dass der Name im Server-Zertifikat zu `TargetHost` passt, oder zur IP-Adresse, zu der verbunden wird (Standard: true).

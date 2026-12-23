@@ -46,6 +46,12 @@ internal static class ModbusTls
                 nameof(options));
         }
 
+        if (options.MaxSessionLifetime is { } lifetime && lifetime <= TimeSpan.Zero)
+            throw new ArgumentException("The maximum session lifetime must be positive.", nameof(options));
+
+        if (options.MaxPendingHandshakes < 0 || options.MaxPendingHandshakesPerAddress < 0)
+            throw new ArgumentException("The handshake limits must not be negative.", nameof(options));
+
         if (options.DenyByDefault && options.Authorize is null)
         {
             throw new ArgumentException(
@@ -239,7 +245,7 @@ internal static class ModbusTls
     /// mutual-TLS handshake, and extracts the client's certificate role into a
     /// <see cref="ModbusSecureSession"/>.
     /// </summary>
-    public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options, object? serverContext)
+    public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options, object? serverContext, CancellationToken cancellationToken)
     {
         var validationCallback = BuildValidationCallback(
             options.RemoteCertificateValidationCallback,
@@ -271,9 +277,10 @@ internal static class ModbusTls
         try
         {
             // Bound the handshake: a client that stalls the TLS handshake would otherwise hold its
-            // connection slot forever.
-            using (var timeoutCts = new CancellationTokenSource(options.HandshakeTimeout))
+            // connection slot forever. A server that stops also ends the handshakes in progress.
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
+                timeoutCts.CancelAfter(options.HandshakeTimeout);
                 await sslStream.AuthenticateAsServerAsync(authOptions, timeoutCts.Token).ConfigureAwait(false);
             }
 

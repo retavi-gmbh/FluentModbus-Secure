@@ -18,6 +18,15 @@ internal static class HostSecurity
         // An authorization callback is mandatory. Without --authorize-roles everything is allowed.
         securityOptions.Authorize = _ => true;
 
+        if (options.TryGetInt("max-session-seconds", out var sessionSeconds))
+            securityOptions.MaxSessionLifetime = TimeSpan.FromSeconds(sessionSeconds);
+
+        if (options.TryGetInt("handshake-timeout-seconds", out var handshakeSeconds))
+            securityOptions.HandshakeTimeout = TimeSpan.FromSeconds(handshakeSeconds);
+
+        if (options.TryGetInt("max-pending-handshakes-per-address", out var perAddress))
+            securityOptions.MaxPendingHandshakesPerAddress = perAddress;
+
         if (options.Has("no-client-certificate"))
             securityOptions.RequireClientCertificate = false;
 
