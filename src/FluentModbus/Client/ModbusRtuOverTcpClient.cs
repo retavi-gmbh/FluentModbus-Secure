@@ -369,7 +369,7 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
                 throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
             }
         }
-        // ASYNC-ONLY: catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        // ASYNC-ONLY: catch (Exception ex) when (ex is not ModbusException and not TimeoutException)
         // ASYNC-ONLY: {
         // ASYNC-ONLY:     CloseAfterFailure();
         // ASYNC-ONLY: 

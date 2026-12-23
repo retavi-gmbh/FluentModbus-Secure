@@ -150,7 +150,7 @@ public partial class ModbusTcpClient
                 throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
             }
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        catch (Exception ex) when (ex is not ModbusException and not TimeoutException)
         {
             CloseAfterFailure();
         
