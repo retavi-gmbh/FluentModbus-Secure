@@ -6,3 +6,4 @@ interop/certs
 interop/go
 doc/images
 *.user
+.claude

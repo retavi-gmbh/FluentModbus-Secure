@@ -11,6 +11,11 @@ against two **independent reference stacks**:
 Everything runs in Docker; nothing is installed on the host except `docker` and `openssl`
 (for generating the test certificates).
 
+The harness is run by hand; it is not part of the CI. Last run: 2026-12-23 against
+`simonvetter/modbus` v1.6.4 and `pymodbus` 3.7.4, all four scenarios passed. The automated
+end-to-end tests in `tests/FluentModbus.E2E` cover `pymodbus` and `openssl` in more depth;
+this harness adds the Go implementation, which also evaluates the role extension.
+
 ## Run
 
 ```bash
