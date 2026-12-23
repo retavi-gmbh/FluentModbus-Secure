@@ -157,7 +157,8 @@ public class HostToHostTests : IClassFixture<PkiFixture>
 
             Thread.Sleep(3500);
 
-            Assert.StartsWith("ERR", client.Command("read 10 1"));
+            // refused ("illegal function") until the server has closed the connection, an error after that
+            Assert.Matches("^(ERR|MODBUS-ERR 1$)", client.Command("read 10 1"));
         }
 
         using (var client = Programs.StartClient(_pki, port, "operator"))

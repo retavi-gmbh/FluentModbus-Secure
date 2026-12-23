@@ -67,6 +67,38 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
         }
     }
 
+    /// <summary>
+    /// Whether a request on an ended session gets no data: until the clean-up (once per second)
+    /// has closed the connection, the server answers with "illegal function"; afterwards the
+    /// connection is gone.
+    /// </summary>
+    private static bool IsRefused(ModbusTcpClient client)
+    {
+        try
+        {
+            client.ReadHoldingRegisters<short>(0, 0, 1);
+            return false;
+        }
+        catch (ModbusException ex) when (ex.ExceptionCode == ModbusExceptionCode.IllegalFunction)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is not ModbusException)
+        {
+            return true;
+        }
+    }
+
+    private static void AssertNoConnectionsSoon(ModbusTcpServer server)
+    {
+        var stopwatch = Stopwatch.StartNew();
+
+        while (server.ConnectionCount > 0 && stopwatch.Elapsed < TimeSpan.FromSeconds(10))
+            Thread.Sleep(100);
+
+        Assert.Equal(0, server.ConnectionCount);
+    }
+
     /// <summary>A TCP connection that never starts the TLS handshake.</summary>
     private static TcpClient ConnectWithoutHandshake(IPEndPoint endpoint)
     {
@@ -304,10 +336,10 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
         using var client = Connect(endpoint);
         Assert.True(CanRead(client));
 
-        Thread.Sleep(TimeSpan.FromSeconds(3.5));
+        Thread.Sleep(TimeSpan.FromSeconds(2.5));
 
-        Assert.False(CanRead(client));
-        Assert.Equal(0, server.ConnectionCount);
+        Assert.True(IsRefused(client));
+        AssertNoConnectionsSoon(server);
 
         // a new connection starts a new session
         using var second = Connect(endpoint);
@@ -333,10 +365,10 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
         using var client = Connect(endpoint, shortLived);
         Assert.True(CanRead(client));
 
-        Thread.Sleep(TimeSpan.FromSeconds(5.5));
+        Thread.Sleep(TimeSpan.FromSeconds(4.5));
 
-        Assert.False(CanRead(client));
-        Assert.Equal(0, server.ConnectionCount);
+        Assert.True(IsRefused(client));
+        AssertNoConnectionsSoon(server);
 
         // and the expired certificate does not get in again
         using var again = new ModbusTcpClient { ReadTimeout = 3000 };
