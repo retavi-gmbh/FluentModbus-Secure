@@ -186,22 +186,45 @@ public class HostToHostTests : IClassFixture<PkiFixture>
         {
             Thread.Sleep(300);
 
-            // while they hold the handshake slots of this address, a client from here is turned away
-            using (var client = Programs.StartClient(_pki, port, "operator"))
-                Assert.StartsWith("CONNECT-ERR", client.ExpectLine());
-
-            // after the handshake timeout the slots are free again
-            Thread.Sleep(2500);
-
+            // They hold all handshake places of this address. A client from here gets in
+            // nevertheless: the oldest idle connection makes room for it. (Before, the client was
+            // turned away until the handshake timeout had freed a place.)
             using (var client = Programs.StartClient(_pki, port, "operator"))
             {
                 Assert.Equal("READY", client.ExpectLine());
                 Assert.Equal("OK 4711", client.Command("read 10 1"));
             }
+
+            Assert.Contains("to make room", Programs.WaitForLog(server, "to make room"));
+
+            // after the handshake timeout the idle connections are gone
+            Thread.Sleep(2500);
+
+            Assert.All(idle.Skip(1), tcpClient =>
+            {
+                tcpClient.ReceiveTimeout = 2000;
+                Assert.True(IsClosedByServer(tcpClient));
+            });
         }
         finally
         {
             idle.ForEach(tcpClient => tcpClient.Dispose());
+        }
+    }
+
+    private static bool IsClosedByServer(System.Net.Sockets.TcpClient tcpClient)
+    {
+        try
+        {
+            return tcpClient.GetStream().Read(new byte[1], 0, 1) == 0;
+        }
+        catch (IOException ex) when (ex.InnerException is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.TimedOut })
+        {
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
         }
     }
 

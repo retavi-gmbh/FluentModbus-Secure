@@ -168,7 +168,7 @@ internal static class ModbusTls
                 if (!customChain.Build(peerCertificate))
                 {
                     var status = string.Join(", ", customChain.ChainStatus.Select(entry => entry.Status.ToString()).Distinct());
-                    return rejection.Set($"the certificate '{peerCertificate.Subject}' is not valid: {status}");
+                    return rejection.Set($"the certificate '{LogText.Sanitize(peerCertificate.Subject)}' is not valid: {status}");
                 }
 
                 // Every link of the built chain is signature-checked, so the chain is anchored if
@@ -188,7 +188,7 @@ internal static class ModbusTls
                 }
 
                 if (anchorIndex < 0)
-                    return rejection.Set($"the certificate '{peerCertificate.Subject}' was not issued by a trusted CA");
+                    return rejection.Set($"the certificate '{LogText.Sanitize(peerCertificate.Subject)}' was not issued by a trusted CA");
 
 #if NET8_0_OR_GREATER
                 if (options.RevocationMode == ModbusRevocationMode.Offline)
@@ -230,7 +230,9 @@ internal static class ModbusTls
 
         public bool Set(string reason)
         {
-            Value = reason;
+            // The reason names the subject of the certificate, which the peer chooses. It ends
+            // up in exception messages and log entries.
+            Value = LogText.Sanitize(reason, maxLength: 1024);
             return false;
         }
     }
@@ -356,9 +358,9 @@ internal static class ModbusTls
                 ModbusSecurityEventIds.ConnectionEstablished,
                 "Secure connection established: client {RemoteEndPoint}, subject {Subject}, thumbprint {Thumbprint}, role {Role}, {Protocol}, {CipherSuite}",
                 tcpClient.Client.RemoteEndPoint,
-                clientCertificate?.Subject ?? "(no certificate)",
+                clientCertificate is null ? "(no certificate)" : LogText.Sanitize(clientCertificate.Subject),
                 clientCertificate?.Thumbprint ?? "-",
-                role ?? "(none)",
+                role is null ? "(none)" : LogText.Sanitize(role),
                 sslStream.SslProtocol,
 #if NET8_0_OR_GREATER
                 sslStream.NegotiatedCipherSuite);

@@ -230,25 +230,26 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
         {
             Thread.Sleep(300);
 
-            // the next connection of the same address is closed at once ...
-            using var rejected = ConnectWithoutHandshake(endpoint);
-            var closedAfter = TimeUntilClosed(rejected, TimeSpan.FromSeconds(5));
+            // The next connection of the same address takes the place of the oldest one. (Before,
+            // the new connection was closed, so that stalled connections could lock out every
+            // other client behind the same address.)
+            using var fourth = ConnectWithoutHandshake(endpoint);
 
-            Assert.NotNull(closedAfter);
+            Assert.NotNull(TimeUntilClosed(stalled[0], TimeSpan.FromSeconds(5)));
 
-            // ... while the three slots stay with the first three
-            Assert.Null(TimeUntilClosed(stalled[0], TimeSpan.FromMilliseconds(300)));
+            // ... while the others keep their places: never more than three
+            Assert.Null(TimeUntilClosed(stalled[1], TimeSpan.FromMilliseconds(300)));
+            Assert.Null(TimeUntilClosed(stalled[2], TimeSpan.FromMilliseconds(300)));
+            Assert.Null(TimeUntilClosed(fourth, TimeSpan.FromMilliseconds(300)));
+
+            // a client gets through although all places are held
+            using var client = Connect(endpoint);
+            Assert.True(CanRead(client));
         }
         finally
         {
             stalled.ForEach(client => client.Dispose());
         }
-
-        // once the stalled connections are gone, a client gets through again
-        Thread.Sleep(500);
-
-        using var client = Connect(endpoint);
-        Assert.True(CanRead(client));
     }
 
     [Fact]
@@ -267,9 +268,16 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
         using var second = ConnectWithoutHandshake(endpoint);
         Thread.Sleep(300);
 
+        // the third connection takes the place of the oldest one
         using var third = ConnectWithoutHandshake(endpoint);
 
-        Assert.NotNull(TimeUntilClosed(third, TimeSpan.FromSeconds(5)));
+        Assert.NotNull(TimeUntilClosed(first, TimeSpan.FromSeconds(5)));
+        Assert.Null(TimeUntilClosed(second, TimeSpan.FromMilliseconds(300)));
+        Assert.Null(TimeUntilClosed(third, TimeSpan.FromMilliseconds(300)));
+
+        // a client gets through although all places are held
+        using var client = Connect(endpoint);
+        Assert.True(CanRead(client));
     }
 
     [Fact]

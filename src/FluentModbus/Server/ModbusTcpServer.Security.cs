@@ -43,6 +43,10 @@ public partial class ModbusTcpServer
         // before the listener is opened: with invalid options it would stay behind and hold the port
         ModbusTls.ValidateServerOptions(securityOptions);
 
+        // A server that is started again gives up its listener first: the new one may use the
+        // same endpoint.
+        Stop();
+
         var tcpClientProvider = new DefaultTcpClientProvider(localEndpoint);
 
         try

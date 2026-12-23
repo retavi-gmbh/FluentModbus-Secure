@@ -10,24 +10,84 @@ namespace FluentModbus;
 /// </summary>
 public partial class ModbusTcpServer : ModbusServer
 {
+    #region Types
+
+    // What belongs to one call of Start(). The loops of a start and every connection they accept
+    // keep their own state, also when the server has been started again in the meantime.
+    private sealed class StartState
+    {
+        public StartState(
+            ITcpClientProvider? provider,
+            bool leaveOpen,
+            Func<TcpClient, CancellationToken, Task<(Stream Stream, object? Session)>>? secureUpgrade,
+            int maxPendingHandshakes,
+            int maxPendingHandshakesPerAddress,
+            CancellationToken token)
+        {
+            Provider = provider;
+            LeaveOpen = leaveOpen;
+            SecureUpgrade = secureUpgrade;
+            MaxPendingHandshakes = maxPendingHandshakes;
+            MaxPendingHandshakesPerAddress = maxPendingHandshakesPerAddress;
+            Token = token;
+        }
+
+        public ITcpClientProvider? Provider { get; }
+
+        public bool LeaveOpen { get; }
+
+        // When set (via StartSecure), each accepted TcpClient is upgraded to a TLS-secured stream
+        // (Modbus/TCP Security) before a request handler is created. The returned 'Session'
+        // object carries the negotiated certificate role. Null for plain Modbus TCP.
+        public Func<TcpClient, CancellationToken, Task<(Stream Stream, object? Session)>>? SecureUpgrade { get; }
+
+        // Limits for TLS handshakes that are still running (0 = no limit).
+        public int MaxPendingHandshakes { get; }
+
+        public int MaxPendingHandshakesPerAddress { get; }
+
+        public CancellationToken Token { get; }
+    }
+
+    // An accepted connection that is not served yet (its TLS handshake is in progress).
+    private sealed class PendingConnection
+    {
+        public PendingConnection(TcpClient tcpClient, IPAddress? addressKey)
+        {
+            TcpClient = tcpClient;
+            AddressKey = addressKey;
+        }
+
+        public TcpClient TcpClient { get; }
+
+        public IPAddress? AddressKey { get; }
+
+        // The position in the list of pending connections; null once the place has been given
+        // back. Guarded by 'Lock'.
+        public LinkedListNode<PendingConnection>? Node { get; set; }
+
+        // Whether the connection had to make room for a newer one. Guarded by 'Lock'.
+        public bool IsEvicted { get; set; }
+    }
+
+    #endregion
+
     #region Fields
 
-    private bool _leaveOpen;
-    private ITcpClientProvider? _tcpClientProvider;
+    // Guarded by 'Lock'.
+    private StartState? _start;
 
-    // When set (via StartSecure), each accepted TcpClient is upgraded to a TLS-secured stream
-    // (Modbus/TCP Security) before a request handler is created. The returned 'Session' object
-    // carries the negotiated certificate role. Null for plain Modbus TCP.
-    private Func<TcpClient, CancellationToken, Task<(Stream Stream, object? Session)>>? _secureUpgrade;
-
-    // Limits for TLS handshakes that are still running (0 = no limit). Guarded by 'Lock'.
-    private int _maxPendingHandshakes;
-    private int _maxPendingHandshakesPerAddress;
+    // The connections that are accepted but not served yet, oldest first. A place is counted
+    // against MaxConnections and the handshake limits until the connection gives it back; that
+    // is why the list is not emptied when the server is started again. Guarded by 'Lock'.
+    private readonly LinkedList<PendingConnection> _pending = new();
     private readonly Dictionary<IPAddress, int> _pendingByAddress = new();
 
-    // Number of accepted connections that have been reserved against MaxConnections but not yet
-    // added to RequestHandlers (e.g. still performing the TLS handshake). Guarded by 'Lock'.
-    private int _pendingConnectionCount;
+    // Entries a peer can cause without proving anything are limited in number.
+    private readonly LogRateLimiter _handshakeFailedLog = new(burst: 20, TimeSpan.FromSeconds(10));
+    private readonly LogRateLimiter _connectionRejectedLog = new(burst: 20, TimeSpan.FromSeconds(10));
+    private readonly LogRateLimiter _connectionCountLog = new(burst: 20, TimeSpan.FromSeconds(10));
+    private readonly LogRateLimiter _acceptFailedLog = new(burst: 5, TimeSpan.FromSeconds(10));
 
     #endregion
 
@@ -73,6 +133,13 @@ public partial class ModbusTcpServer : ModbusServer
     public int MaxConnections { get; set; } = 100;
 
     /// <summary>
+    /// Gets or sets the maximum number of concurrent connections from one remote address. For
+    /// IPv6 all addresses of a /64 network count as one. A value of zero (default) means there is
+    /// no limit. Mind clients that share one address (NAT, gateways) when setting this.
+    /// </summary>
+    public int MaxConnectionsPerAddress { get; set; } = 0;
+
+    /// <summary>
     /// Gets the number of currently connected clients.
     /// </summary>
     public int ConnectionCount => RequestHandlers.Count;
@@ -106,6 +173,10 @@ public partial class ModbusTcpServer : ModbusServer
     /// </summary>
     public void Start(IPEndPoint localEndpoint)
     {
+        // A server that is started again gives up its listener first: the new one may use the
+        // same endpoint.
+        Stop();
+
         Start(new DefaultTcpClientProvider(localEndpoint));
     }
 
@@ -126,216 +197,235 @@ public partial class ModbusTcpServer : ModbusServer
         int maxPendingHandshakes,
         int maxPendingHandshakesPerAddress)
     {
-        base.StopProcessing();
-        DisposeRequestHandlers();
-
-        _tcpClientProvider = tcpClientProvider;
-        _leaveOpen = leaveOpen;
-        _secureUpgrade = secureUpgrade;
-        _maxPendingHandshakes = maxPendingHandshakes;
-        _maxPendingHandshakesPerAddress = maxPendingHandshakesPerAddress;
+        // ends the previous start: its loops, its connections and - unless it is the provider
+        // that is used again or was to be left open - its listener
+        StopCore(nextProvider: tcpClientProvider);
 
         base.StartProcessing();
 
+        // The token of this start. 'CTS' itself is replaced when the server is started again.
+        var start = new StartState(tcpClientProvider, leaveOpen, secureUpgrade, maxPendingHandshakes, maxPendingHandshakesPerAddress, CTS.Token);
+
         lock (Lock)
-        {
-            _pendingConnectionCount = 0;
-            _pendingByAddress.Clear();
-        }
+            _start = start;
 
-        // The token of this start. The loops below and every connection they accept belong to it;
-        // 'CTS' itself is replaced when the server is started again.
-        var token = CTS.Token;
-
-        // accept clients asynchronously
         /* https://stackoverflow.com/questions/2782802/can-net-task-instances-go-out-of-scope-during-run */
-        Task.Run(async () =>
-        {
-            while (!token.IsCancellationRequested)
-            {
-                TcpClient tcpClient;
-
-                try
-                {
-                    // There are no default timeouts (SendTimeout and ReceiveTimeout = 0),
-                    // use ConnectionTimeout instead.
-                    tcpClient = await tcpClientProvider.AcceptTcpClientAsync().ConfigureAwait(false);
-                }
-                catch (Exception) when (token.IsCancellationRequested)
-                {
-                    // the listener was closed because the server stops
-                    return;
-                }
-                catch (ObjectDisposedException)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    // A failed accept (for example a connection that was reset while it waited in
-                    // the backlog) must not end the loop: the server would stay up but deaf.
-                    Logger.LogWarning(ex, "Accepting a client connection failed");
-
-                    try { await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { return; }
-
-                    continue;
-                }
-
-                // Handle each accepted client on its own task so that a slow (or hostile) TLS
-                // handshake cannot block the acceptance of other clients.
-                _ = HandleAcceptedClientAsync(tcpClient, token);
-            }
-        }, token);
-
-        // remove clients asynchronously
-        /* https://stackoverflow.com/questions/2782802/can-net-task-instances-go-out-of-scope-during-run */
-        Task.Run(async () =>
-        {
-            while (!token.IsCancellationRequested)
-            {
-                // Collect the handlers to remove under the lock, but dispose them OUTSIDE the lock.
-                // Dispose() waits for the handler's receive task, which may itself be blocking on
-                // 'Lock' inside WriteResponse - waiting for it while holding 'Lock' would deadlock.
-                List<ModbusTcpRequestHandler>? handlersToDispose = null;
-
-                lock (Lock)
-                {
-                    if (token.IsCancellationRequested)
-                        return;
-
-                    // see remarks to "TcpClient.Connected" property
-                    // https://docs.microsoft.com/en-us/dotnet/api/system.net.sockets.tcpclient.connected?redirectedfrom=MSDN&view=netframework-4.8#System_Net_Sockets_TcpClient_Connected
-                    foreach (var requestHandler in RequestHandlers.ToList())
-                    {
-                        var isExpired = requestHandler.IsSessionExpired;
-
-                        if (// This condition may become true if an external TcpClientProvider is used
-                            // and the user set a custom read timeout on the provided TcpClient.
-                            // This should be the only cause but since "ReceiveRequestAsync" is never
-                            // awaited, the actual cause may be different.
-                            requestHandler.CancellationToken.IsCancellationRequested ||
-                            // or there was no request received within the specified timeout
-                            requestHandler.LastRequest.Elapsed > ConnectionTimeout ||
-                            // or the secure session has reached its end (certificate expiry, maximum lifetime)
-                            isExpired)
-                        {
-                            if (requestHandler.CancellationToken.IsCancellationRequested)
-                                Logger.LogInformation($"Connection {requestHandler.DisplayName} was closed due to an error");
-
-                            else if (isExpired)
-                                Logger.LogInformation(ModbusSecurityEventIds.SessionExpired, "Connection {ConnectionName} was closed because its secure session expired", requestHandler.DisplayName);
-
-                            else
-                                Logger.LogInformation($"Connection {requestHandler.DisplayName} timed out");
-
-                            // remove request handler
-                            RequestHandlers.Remove(requestHandler);
-                            Logger.LogInformation($"{RequestHandlers.Count} {(RequestHandlers.Count == 1 ? "client is" : "clients are")} connected");
-
-                            (handlersToDispose ??= new List<ModbusTcpRequestHandler>()).Add(requestHandler);
-                        }
-                    }
-                }
-
-                if (handlersToDispose is not null)
-                {
-                    foreach (var requestHandler in handlersToDispose)
-                    {
-                        try { requestHandler.Dispose(); }
-                        catch { /* ignore error */ }
-                    }
-                }
-
-                try { await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
-                catch (OperationCanceledException) { return; }
-            }
-        }, token);
+        _ = Task.Run(() => AcceptClientsAsync(start));
+        _ = Task.Run(() => RemoveClientsAsync(start));
     }
 
-    private async Task HandleAcceptedClientAsync(TcpClient tcpClient, CancellationToken token)
+    // accept clients asynchronously
+    private async Task AcceptClientsAsync(StartState start)
     {
-        var isSecure = _secureUpgrade is not null;
-        var remoteAddress = isSecure ? TryGetRemoteAddress(tcpClient) : null;
+        var token = start.Token;
+        var consecutiveFailures = 0;
 
-        // Reserve a connection slot BEFORE creating the request handler. A handler starts receiving
-        // (and processing) requests as soon as it is constructed, so an over-limit client must be
-        // rejected here - otherwise it could get a response before the limit check runs. The pending
-        // counter accounts for connections that are reserved but not yet added (e.g. still doing the
-        // TLS handshake).
-        lock (Lock)
+        while (true)
         {
-            var isRejected =
-                token.IsCancellationRequested ||
-                MaxConnections > 0 && RequestHandlers.Count + _pendingConnectionCount >= MaxConnections;
+            TcpClient tcpClient;
 
-            // Handshakes are work for peers that have not proven anything yet. Their number is
-            // limited in total and per remote address, so that one host cannot occupy all of them.
-            if (!isRejected && isSecure)
+            try
             {
-                if (_maxPendingHandshakes > 0 && _pendingConnectionCount >= _maxPendingHandshakes)
-                    isRejected = true;
-
-                else if (_maxPendingHandshakesPerAddress > 0 && remoteAddress is not null &&
-                    _pendingByAddress.TryGetValue(remoteAddress, out var pendingOfAddress) &&
-                    pendingOfAddress >= _maxPendingHandshakesPerAddress)
-                    isRejected = true;
+                // There are no default timeouts (SendTimeout and ReceiveTimeout = 0),
+                // use ConnectionTimeout instead.
+                tcpClient = await start.Provider!.AcceptTcpClientAsync().ConfigureAwait(false);
+                consecutiveFailures = 0;
             }
-
-            if (isRejected)
+            catch (Exception) when (token.IsCancellationRequested)
             {
-                if (isSecure && !token.IsCancellationRequested)
+                // the listener was closed because the server stops
+                return;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                // A failed accept (for example a connection that was reset while it waited in
+                // the backlog) must not end the loop: the server would stay up but deaf.
+                consecutiveFailures++;
+
+                if (_acceptFailedLog.TryAcquire(out var suppressed))
+                    Logger.LogWarning(ex, "Accepting a client connection failed ({SuppressedCount} further failures were not logged)", suppressed);
+
+                // A single failure costs nothing, so that a peer cannot slow down the acceptance
+                // of others. Only a listener that fails again and again is given a pause.
+                if (consecutiveFailures > 1)
                 {
-                    Logger.LogWarning(
-                        ModbusSecurityEventIds.HandshakeRejected,
-                        "Connection from {RemoteAddress} closed before the TLS handshake: connection or handshake limit reached ({PendingHandshakes} handshakes in progress, {Connections} connections)",
-                        remoteAddress,
-                        _pendingConnectionCount,
-                        RequestHandlers.Count);
+                    var pause = TimeSpan.FromMilliseconds(Math.Min(1000, 10 << Math.Min(consecutiveFailures - 2, 7)));
+
+                    try { await Task.Delay(pause, token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
                 }
 
-                try { tcpClient.Close(); }
-                catch { /* ignore */ }
+                continue;
+            }
+
+            if (token.IsCancellationRequested)
+            {
+                // This loop belongs to a start that has ended; its last accept only returned
+                // now. If the server runs again on the same provider, the connection belongs
+                // to that start. Otherwise nobody serves it.
+                StartState? current;
+
+                lock (Lock)
+                    current = _start;
+
+                if (current is not null && ReferenceEquals(current.Provider, start.Provider) && !current.Token.IsCancellationRequested)
+                    _ = HandleAcceptedClientAsync(tcpClient, current);
+
+                else
+                    CloseQuietly(tcpClient);
 
                 return;
             }
 
-            _pendingConnectionCount++;
+            // Handle each accepted client on its own task so that a slow (or hostile) TLS
+            // handshake cannot block the acceptance of other clients.
+            _ = HandleAcceptedClientAsync(tcpClient, start);
+        }
+    }
 
-            if (remoteAddress is not null)
-                _pendingByAddress[remoteAddress] = _pendingByAddress.TryGetValue(remoteAddress, out var count) ? count + 1 : 1;
+    // remove clients asynchronously
+    private async Task RemoveClientsAsync(StartState start)
+    {
+        var token = start.Token;
+
+        while (!token.IsCancellationRequested)
+        {
+            // Collect the handlers to remove under the lock, but dispose them OUTSIDE the lock.
+            // Dispose() waits for the handler's task, which may itself be waiting for 'Lock' -
+            // waiting for it while holding 'Lock' would deadlock. The log entries are written
+            // outside the lock, too: a slow log must not hold up the requests.
+            List<(ModbusTcpRequestHandler Handler, int Reason)>? removed = null;
+            var remaining = 0;
+
+            lock (Lock)
+            {
+                if (token.IsCancellationRequested)
+                    return;
+
+                // see remarks to "TcpClient.Connected" property
+                // https://docs.microsoft.com/en-us/dotnet/api/system.net.sockets.tcpclient.connected?redirectedfrom=MSDN&view=netframework-4.8#System_Net_Sockets_TcpClient_Connected
+                foreach (var requestHandler in RequestHandlers.ToList())
+                {
+                    int reason;
+
+                    // The connection has ended: the client closed it, an error occurred, or the
+                    // client did not accept a response in time.
+                    if (requestHandler.CancellationToken.IsCancellationRequested)
+                        reason = 0;
+
+                    // the secure session has reached its end (certificate expiry, maximum lifetime)
+                    else if (requestHandler.IsSessionExpired)
+                        reason = 1;
+
+                    // there was no request received within the specified timeout
+                    else if (requestHandler.LastRequest.Elapsed > ConnectionTimeout)
+                        reason = 2;
+
+                    else
+                        continue;
+
+                    RequestHandlers.Remove(requestHandler);
+                    (removed ??= new List<(ModbusTcpRequestHandler, int)>()).Add((requestHandler, reason));
+                }
+
+                remaining = RequestHandlers.Count;
+            }
+
+            if (removed is not null)
+            {
+                foreach (var (requestHandler, reason) in removed)
+                {
+                    try { requestHandler.Dispose(); }
+                    catch { /* ignore error */ }
+
+                    if (reason == 1)
+                        Logger.LogInformation(ModbusSecurityEventIds.SessionExpired, "Connection {ConnectionName} was closed because its secure session expired", requestHandler.DisplayName);
+
+                    else if (_connectionCountLog.TryAcquire(out _))
+                        Logger.LogInformation(reason == 0 ? "Connection {ConnectionName} has ended" : "Connection {ConnectionName} timed out", requestHandler.DisplayName);
+                }
+
+                LogConnectionCount(remaining);
+            }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+
+    private void LogConnectionCount(int count)
+    {
+        if (_connectionCountLog.TryAcquire(out _))
+            Logger.LogInformation("{ConnectionCount} {Clients} connected", count, count == 1 ? "client is" : "clients are");
+    }
+
+    private async Task HandleAcceptedClientAsync(TcpClient tcpClient, StartState start)
+    {
+        var token = start.Token;
+        var isSecure = start.SecureUpgrade is not null;
+        var remoteAddress = TryGetRemoteAddress(tcpClient);
+        var addressKey = remoteAddress is null ? null : GetAddressKey(remoteAddress);
+
+        // Reserve a place BEFORE creating the request handler. A handler starts receiving (and
+        // processing) requests as soon as it is constructed, so an over-limit client must be
+        // rejected here - otherwise it could get a response before the limit check runs.
+        PendingConnection? pending;
+        List<PendingConnection>? evicted = null;
+        string? rejection;
+        int pendingCount;
+        int connectionCount;
+
+        lock (Lock)
+        {
+            pending = TryReserve(tcpClient, addressKey, start, ref evicted, out rejection);
+            pendingCount = _pending.Count;
+            connectionCount = RequestHandlers.Count;
+        }
+
+        // Closing the socket ends the handshake of a connection that had to make room.
+        if (evicted is not null)
+        {
+            foreach (var connection in evicted)
+                CloseQuietly(connection.TcpClient);
+        }
+
+        if (pending is null)
+        {
+            CloseQuietly(tcpClient);
+
+            if (rejection is not null && _connectionRejectedLog.TryAcquire(out var suppressed))
+            {
+                Logger.LogWarning(
+                    ModbusSecurityEventIds.HandshakeRejected,
+                    "Connection from {RemoteAddress} closed without being served: {Reason} ({PendingHandshakes} handshakes in progress, {Connections} connections; {SuppressedCount} similar entries were not logged)",
+                    remoteAddress,
+                    rejection,
+                    pendingCount,
+                    connectionCount,
+                    suppressed);
+            }
+
+            return;
         }
 
         Stream? stream = null;
         object? session = null;
+        Exception? failure = null;
 
         try
         {
             // Perform the TLS handshake (Modbus/TCP Security) and extract the certificate role.
             if (isSecure)
-                (stream, session) = await _secureUpgrade!(tcpClient, token).ConfigureAwait(false);
+                (stream, session) = await start.SecureUpgrade!(tcpClient, token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            // e.g. a failed TLS handshake or a client that disconnected mid-handshake. A server
-            // that stops ends its handshakes itself; that is not worth an entry.
-            if (!token.IsCancellationRequested)
-            {
-                Logger.LogWarning(
-                    ModbusSecurityEventIds.HandshakeFailed,
-                    ex,
-                    "TLS handshake with {RemoteAddress} failed: {Reason}",
-                    remoteAddress,
-                    DescribeException(ex));
-            }
-
-            try { tcpClient.Close(); }
-            catch { /* ignore */ }
-
-            lock (Lock)
-                ReleasePendingSlot(remoteAddress);
-
-            return;
+            // e.g. a failed TLS handshake or a client that disconnected mid-handshake
+            failure = ex;
         }
 
         // The handler is created and registered in one step under the lock, and only if this start
@@ -343,66 +433,197 @@ public partial class ModbusTcpServer : ModbusServer
         // under the same lock, so a handshake that finishes late can never leave a connection
         // behind that is served after the server has stopped.
         ModbusTcpRequestHandler? requestHandler = null;
+        var wasEvicted = false;
 
         try
         {
             lock (Lock)
             {
-                ReleasePendingSlot(remoteAddress);
+                // The place is given back here in every case; nothing that can fail (and no log
+                // entry) comes before it.
+                wasEvicted = pending.IsEvicted;
+                Release(pending);
 
-                if (!token.IsCancellationRequested)
+                if (failure is null && !wasEvicted && !token.IsCancellationRequested)
                 {
                     requestHandler = stream is null
                         ? new ModbusTcpRequestHandler(tcpClient, this, Logger)
                         : new ModbusTcpRequestHandler(tcpClient, stream, this, Logger, session);
 
                     RequestHandlers.Add(requestHandler);
-                    Logger.LogInformation($"{RequestHandlers.Count} {(RequestHandlers.Count == 1 ? "client is" : "clients are")} connected");
+                    connectionCount = RequestHandlers.Count;
                 }
             }
         }
         catch (Exception ex)
         {
-            // This method runs as a fire-and-forget task, so make sure no exception escapes unobserved.
-            Logger.LogDebug(ex, "The client connection could not be registered");
+            // for example a client that is already gone
+            failure = ex;
         }
 
-        if (requestHandler is null)
+        if (requestHandler is not null)
         {
-            // The handler owns the stream/session once constructed; otherwise they are released here.
-            try { stream?.Dispose(); }
-            catch { /* ignore */ }
+            LogConnectionCount(connectionCount);
+            return;
+        }
 
-            (session as IDisposable)?.Dispose();
+        // The handler owns the stream/session once constructed; otherwise they are released here.
+        try { stream?.Dispose(); }
+        catch { /* ignore */ }
 
-            try { tcpClient.Close(); }
-            catch { /* ignore */ }
+        try { (session as IDisposable)?.Dispose(); }
+        catch { /* ignore */ }
+
+        CloseQuietly(tcpClient);
+
+        // A server that stops ends its handshakes itself; that is not worth an entry.
+        if (token.IsCancellationRequested)
+            return;
+
+        if (wasEvicted)
+        {
+            if (_connectionRejectedLog.TryAcquire(out var suppressed))
+            {
+                Logger.LogWarning(
+                    ModbusSecurityEventIds.HandshakeRejected,
+                    "TLS handshake with {RemoteAddress} ended to make room for a newer connection: connection or handshake limit reached ({SuppressedCount} similar entries were not logged)",
+                    remoteAddress,
+                    suppressed);
+            }
+        }
+        else if (failure is not null && isSecure)
+        {
+            if (_handshakeFailedLog.TryAcquire(out var suppressed))
+            {
+                // The entry carries the description only. The exception object goes into a
+                // separate entry for diagnosis: its text is not under the control of this library.
+                Logger.LogWarning(
+                    ModbusSecurityEventIds.HandshakeFailed,
+                    "TLS handshake with {RemoteAddress} failed: {Reason} ({SuppressedCount} further failures were not logged)",
+                    remoteAddress,
+                    LogText.Describe(failure),
+                    suppressed);
+
+                Logger.LogDebug(failure, "TLS handshake with {RemoteAddress} failed", remoteAddress);
+            }
+        }
+        else if (failure is not null)
+        {
+            Logger.LogDebug(failure, "The client connection could not be registered");
         }
     }
 
-    // the messages of the exception and its causes, in one line
-    private static string DescribeException(Exception exception)
+    // Decides whether an accepted connection gets a place. Handshakes are work for peers that
+    // have not proven anything yet, so their number is limited in total and per remote address.
+    // When a limit is reached, the OLDEST handshake in progress makes room: an honest client
+    // finishes its handshake within milliseconds, so the oldest one is most likely a connection
+    // that is only held open. Rejecting the new connection instead would let such connections
+    // lock everyone else out. Connections that are already served never make room.
+    // Must be called while holding 'Lock'.
+    private PendingConnection? TryReserve(TcpClient tcpClient, IPAddress? addressKey, StartState start, ref List<PendingConnection>? evicted, out string? rejection)
     {
-        var description = exception.Message;
+        rejection = null;
 
-        for (var inner = exception.InnerException; inner is not null; inner = inner.InnerException)
-            description += " <- " + inner.Message;
+        if (start.Token.IsCancellationRequested)
+            return null;
 
-        return description.Replace('\r', ' ').Replace('\n', ' ');
+        var isSecure = start.SecureUpgrade is not null;
+        var maxConnections = MaxConnections;
+        var maxConnectionsPerAddress = MaxConnectionsPerAddress;
+
+        var servedOfAddress = 0;
+
+        if (maxConnectionsPerAddress > 0 && addressKey is not null)
+        {
+            foreach (var requestHandler in RequestHandlers)
+            {
+                if (addressKey.Equals(requestHandler.RemoteAddressKey))
+                    servedOfAddress++;
+            }
+        }
+
+        while (true)
+        {
+            var pendingOfAddress = addressKey is not null && _pendingByAddress.TryGetValue(addressKey, out var count) ? count : 0;
+            PendingConnection victim;
+
+            if (isSecure && start.MaxPendingHandshakesPerAddress > 0 && pendingOfAddress >= start.MaxPendingHandshakesPerAddress)
+            {
+                victim = FindOldestPending(addressKey);
+            }
+            else if (maxConnectionsPerAddress > 0 && addressKey is not null && servedOfAddress + pendingOfAddress >= maxConnectionsPerAddress)
+            {
+                if (pendingOfAddress == 0)
+                {
+                    rejection = "the connection limit per address is reached";
+                    return null;
+                }
+
+                victim = FindOldestPending(addressKey);
+            }
+            else if (isSecure && start.MaxPendingHandshakes > 0 && _pending.Count >= start.MaxPendingHandshakes)
+            {
+                victim = _pending.First!.Value;
+            }
+            else if (maxConnections > 0 && RequestHandlers.Count + _pending.Count >= maxConnections)
+            {
+                if (_pending.Count == 0)
+                {
+                    rejection = "the connection limit is reached";
+                    return null;
+                }
+
+                victim = _pending.First!.Value;
+            }
+            else
+            {
+                break;
+            }
+
+            victim.IsEvicted = true;
+            Release(victim);
+            (evicted ??= new List<PendingConnection>()).Add(victim);
+        }
+
+        var pending = new PendingConnection(tcpClient, addressKey);
+        pending.Node = _pending.AddLast(pending);
+
+        if (addressKey is not null)
+            _pendingByAddress[addressKey] = _pendingByAddress.TryGetValue(addressKey, out var current) ? current + 1 : 1;
+
+        return pending;
     }
 
     // must be called while holding 'Lock'
-    private void ReleasePendingSlot(IPAddress? remoteAddress)
+    private PendingConnection FindOldestPending(IPAddress? addressKey)
     {
-        _pendingConnectionCount--;
+        for (var node = _pending.First; node is not null; node = node.Next)
+        {
+            if (Equals(node.Value.AddressKey, addressKey))
+                return node.Value;
+        }
 
-        if (remoteAddress is not null && _pendingByAddress.TryGetValue(remoteAddress, out var count))
+        // cannot happen: the caller has counted at least one
+        return _pending.First!.Value;
+    }
+
+    // Gives the place of a pending connection back. Giving it back twice has no effect, so the
+    // count can never become wrong. Must be called while holding 'Lock'.
+    private void Release(PendingConnection pending)
+    {
+        if (pending.Node is null)
+            return;
+
+        _pending.Remove(pending.Node);
+        pending.Node = null;
+
+        if (pending.AddressKey is not null && _pendingByAddress.TryGetValue(pending.AddressKey, out var count))
         {
             if (count <= 1)
-                _pendingByAddress.Remove(remoteAddress);
+                _pendingByAddress.Remove(pending.AddressKey);
 
             else
-                _pendingByAddress[remoteAddress] = count - 1;
+                _pendingByAddress[pending.AddressKey] = count - 1;
         }
     }
 
@@ -419,8 +640,40 @@ public partial class ModbusTcpServer : ModbusServer
         }
     }
 
+    /// <summary>
+    /// What counts as one remote address for the limits per address. A host with an IPv6 network
+    /// has 2^64 addresses or more at its disposal, so for IPv6 the /64 network is the unit. An
+    /// IPv4 address that arrives in its IPv6 form is the same host as in its IPv4 form.
+    /// </summary>
+    internal static IPAddress GetAddressKey(IPAddress address)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetworkV6)
+            return address;
+
+        var bytes = address.GetAddressBytes();
+
+        // ::ffff:a.b.c.d
+        var isMappedIPv4 = bytes[10] == 0xFF && bytes[11] == 0xFF;
+
+        for (var i = 0; i < 10 && isMappedIPv4; i++)
+            isMappedIPv4 = bytes[i] == 0;
+
+        if (isMappedIPv4)
+            return new IPAddress(new[] { bytes[12], bytes[13], bytes[14], bytes[15] });
+
+        Array.Clear(bytes, 8, 8);
+
+        return new IPAddress(bytes);
+    }
+
+    private static void CloseQuietly(TcpClient tcpClient)
+    {
+        try { tcpClient.Close(); }
+        catch { /* ignore */ }
+    }
+
     // Takes the handlers out of the list under the lock and disposes them outside of it (Dispose()
-    // waits for the handler's receive task, which may itself wait for 'Lock').
+    // waits for the handler's task, which may itself wait for 'Lock').
     private void DisposeRequestHandlers()
     {
         List<ModbusTcpRequestHandler> handlers;
@@ -444,15 +697,15 @@ public partial class ModbusTcpServer : ModbusServer
     /// <param name="tcpClient">The TCP client to communicate with.</param>
     public void Start(TcpClient tcpClient)
     {
-        base.StopProcessing();
-        DisposeRequestHandlers();
-
-        _secureUpgrade = null;
+        StopCore(nextProvider: null);
 
         base.StartProcessing();
 
         lock (Lock)
+        {
+            _start = new StartState(provider: null, leaveOpen: true, secureUpgrade: null, maxPendingHandshakes: 0, maxPendingHandshakesPerAddress: 0, CTS.Token);
             RequestHandlers.Add(new ModbusTcpRequestHandler(tcpClient, this, Logger));
+        }
     }
 
     /// <summary>
@@ -460,12 +713,29 @@ public partial class ModbusTcpServer : ModbusServer
     /// </summary>
     public override void Stop()
     {
+        StopCore(nextProvider: null);
+    }
+
+    private void StopCore(ITcpClientProvider? nextProvider)
+    {
+        // cancels the token of the current start: its loops end, handshakes in progress are
+        // aborted and no connection is added anymore
         base.StopProcessing();
 
-        if (!_leaveOpen)
-            _tcpClientProvider?.Dispose();
+        StartState? start;
 
-        // StopProcessing() has cancelled the token of this start, so no connection is added anymore.
+        lock (Lock)
+        {
+            start = _start;
+            _start = null;
+        }
+
+        if (start?.Provider is not null && !start.LeaveOpen && !ReferenceEquals(start.Provider, nextProvider))
+        {
+            try { start.Provider.Dispose(); }
+            catch { /* ignore error */ }
+        }
+
         DisposeRequestHandlers();
     }
 

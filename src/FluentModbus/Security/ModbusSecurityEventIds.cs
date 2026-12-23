@@ -17,7 +17,7 @@ public static class ModbusSecurityEventIds
     /// <summary>A request was rejected by the authorization. Level: warning.</summary>
     public static readonly EventId RequestDenied = new(8022, nameof(RequestDenied));
 
-    /// <summary>A connection was closed before the handshake because a handshake limit was reached. Level: warning.</summary>
+    /// <summary>A connection was not served, or its handshake was ended to make room for a newer one, because a connection or handshake limit was reached. Level: warning.</summary>
     public static readonly EventId HandshakeRejected = new(8023, nameof(HandshakeRejected));
 
     /// <summary>A connection was closed because its client certificate expired or its maximum lifetime was reached. Level: information.</summary>

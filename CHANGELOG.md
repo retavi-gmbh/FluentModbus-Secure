@@ -76,8 +76,29 @@
 - Server: the exception response to a function code of 0x80 or above lost the error bit (0x83 was
   answered as function code 0x03).
 
+- TCP server: `Dispose()` without `Stop()` left the listener and the connections open; clients
+  were still served by the disposed server, without any timeout. `Dispose()` now does what
+  `Stop()` does. The same applies to the serial port of the RTU server.
+- TCP server: starting the server again made the count of handshakes in progress negative, which
+  raised the limits with every restart. `Start` without `Stop` also left the previous listener
+  bound.
+- Modbus/TCP Security, server: the handshake limits rejected the new connection when they were
+  reached, so connections that were only held open could lock out every other client (also
+  through `MaxConnections`). Now the oldest handshake in progress makes room. For IPv6 a /64
+  network counts as one address. New: `MaxConnectionsPerAddress`.
+- Modbus/TCP Security, server: text from a client certificate (subject, role) reached the log
+  with its control characters, so a certificate could forge log entries. Such text is now
+  written with control characters made visible and limited in length. The entries for failed
+  and rejected handshakes are limited to 20 in 10 seconds each.
+- Server: an exception thrown by the logger could leave a handshake place occupied or end the
+  loops of the server. Such exceptions are now swallowed. Log entries are no longer written
+  while the server lock is held.
+
 ### Changed behaviour
 - TCP server: `MaxConnections` is 100 by default (before: no limit). Set it to zero for no limit.
+- Modbus/TCP Security, server: the log entry for a failed handshake (8020) no longer carries the
+  exception object; it follows in a separate entry at level Debug.
+- TCP server: a single failed accept no longer costs a pause of one second.
 - TCP server: only requests the server answers reset the idle timeout (`ConnectionTimeout`). A
   connection that only sends frames for unit identifiers the server does not serve is closed.
 - TCP server, synchronous operation: `Update()` processes the waiting requests; the responses are

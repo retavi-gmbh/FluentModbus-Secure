@@ -185,15 +185,19 @@ public sealed class ModbusTcpServerSecurityOptions : ModbusTcpSecurityOptions
     public TimeSpan? MaxSessionLifetime { get; set; }
 
     /// <summary>
-    /// The maximum number of TLS handshakes that may be in progress at the same time; further
-    /// connections are closed immediately. A handshake is work the server does for a peer that has
-    /// not proven anything yet. Zero means no limit. Default is 32.
+    /// The maximum number of TLS handshakes that may be in progress at the same time. A handshake
+    /// is work the server does for a peer that has not proven anything yet. When the limit is
+    /// reached, the oldest handshake in progress is ended to make room for the new connection: an
+    /// honest client finishes its handshake within milliseconds, so the oldest one is most likely
+    /// a connection that is only held open. Zero means no limit. Default is 32.
     /// </summary>
     public int MaxPendingHandshakes { get; set; } = 32;
 
     /// <summary>
     /// The maximum number of TLS handshakes in progress per remote IP address, so that a single
-    /// host cannot use up <see cref="MaxPendingHandshakes"/>. Zero means no limit. Default is 4.
+    /// host cannot use up <see cref="MaxPendingHandshakes"/>. When the limit is reached, the
+    /// oldest handshake of that address makes room. For IPv6 all addresses of a /64 network count
+    /// as one. Zero means no limit. Default is 4.
     /// </summary>
     public int MaxPendingHandshakesPerAddress { get; set; } = 4;
 

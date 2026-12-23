@@ -68,6 +68,7 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 
         _remoteEndPoint = remoteEndPoint.ToString();
         DisplayName = remoteEndPoint.Address.ToString();
+        RemoteAddressKey = ModbusTcpServer.GetAddressKey(remoteEndPoint.Address);
         CancellationToken.Register(CloseTransport);
 
         base.Start();
@@ -78,6 +79,9 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     #region Properties
 
     public override string DisplayName { get; }
+
+    /// <summary>What the limits per remote address count this connection under.</summary>
+    public IPAddress RemoteAddressKey { get; }
 
     protected override bool IsResponseRequired => true;
 
@@ -203,8 +207,8 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
                     rawFunctionCode,
                     UnitIdentifier,
                     _remoteEndPoint,
-                    session.ClientCertificate?.Subject ?? "(no certificate)",
-                    session.Role ?? "(none)",
+                    session.ClientCertificate is null ? "(no certificate)" : LogText.Sanitize(session.ClientCertificate.Subject),
+                    session.Role is null ? "(none)" : LogText.Sanitize(session.Role),
                     suppressed);
             }
         }

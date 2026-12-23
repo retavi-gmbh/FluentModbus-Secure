@@ -153,7 +153,7 @@ public abstract class ModbusServer : IDisposable
     {
         Lock = this;
         IsAsynchronous = isAsynchronous;
-        Logger = logger;
+        Logger = logger is GuardedLogger ? logger : new GuardedLogger(logger);
 
         MaxInputRegisterAddress = ushort.MaxValue;
         MaxHoldingRegisterAddress = ushort.MaxValue;
@@ -225,7 +225,8 @@ public abstract class ModbusServer : IDisposable
     public bool AlwaysRaiseChangedEvent { get; set; } = false;
 
     /// <summary>
-    /// Gets the logger.
+    /// Gets the logger. It passes the entries on to the logger the server was created with; an
+    /// exception of that logger is swallowed.
     /// </summary>
     protected ILogger Logger { get; }
 
@@ -400,9 +401,9 @@ public abstract class ModbusServer : IDisposable
         {
             _task_process_requests?.Wait();
         }
-        catch (Exception ex) when (ex.InnerException.GetType() == typeof(TaskCanceledException))
+        catch (Exception)
         {
-            //
+            // the task has ended, cancelled or with an exception
         }
     }
 
@@ -531,8 +532,10 @@ public abstract class ModbusServer : IDisposable
     {
         if (!_disposedValue)
         {
+            // Stop() and not only StopProcessing(): the listener and the connections of a TCP
+            // server (or the serial port of an RTU server) must not outlive the server object.
             if (disposing)
-                StopProcessing();
+                Stop();
 
             _disposedValue = true;
         }

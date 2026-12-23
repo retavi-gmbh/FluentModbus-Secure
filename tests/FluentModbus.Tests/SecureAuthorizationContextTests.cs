@@ -268,7 +268,11 @@ public class SecureAuthorizationContextTests : IClassFixture<XUnitFixture>, IDis
 
         Assert.Equal(LogLevel.Warning, entry.Level);
         Assert.Contains("127.0.0.1", entry.Message);
-        Assert.NotNull(entry.Exception);
+
+        // The audit entry carries the description only; the exception object is part of a
+        // separate entry for diagnosis.
+        Assert.Null(entry.Exception);
+        Assert.Contains(logger.Entries, other => other.Level == LogLevel.Debug && other.Exception is not null);
         Assert.Empty(logger.OfEvent(ModbusSecurityEventIds.ConnectionEstablished));
     }
 

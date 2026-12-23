@@ -74,7 +74,9 @@ If the client is not allowed to do something, the call throws a `ModbusException
 - `IntermediateCertificates` – intermediate CA certificates to send along with your own certificate (net8.0 only).
 - `RevocationMode` – whether and how revoked certificates are detected: `NoCheck` (default), `Online` or `Offline` with `RevocationLists` (see "Revoked certificates").
 - `HandshakeTimeout` – abort a stalled TLS handshake (default: 10 seconds).
-- `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (server) – how many handshakes may run at the same time, in total and per remote address (default: 32 and 4).
+- `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (server) – how many handshakes may run at the same time, in total and per remote address (default: 32 and 4). When a limit is reached, the oldest handshake in progress is ended to make room for the new connection, so that connections which are only held open cannot lock out other clients. For IPv6 a /64 network counts as one address.
+- `ModbusTcpServer.MaxConnections`, `MaxConnectionsPerAddress` – how many connections are served at the same time, in total (default: 100) and per remote address (default: no limit). Connections that are served never make room for new ones.
+- `ModbusTcpServer.SendTimeout` – how long a client may take to accept a response before its connection is closed (default: 5 seconds).
 - `MaxSessionLifetime` (server) – close a connection after this time, so the client has to present a valid certificate again (default: no limit; a connection always ends when the client certificate expires).
 - `EnforceSpecCipherSuites` – limit to modern, spec-compliant cipher suites (net8.0 + non-Windows only; default: false).
 - `TargetHost` (client) – host name for the TLS check.
@@ -111,11 +113,17 @@ fixed event identifiers (`ModbusSecurityEventIds`):
 
 | Id | Level | Meaning |
 |---|---|---|
-| 8020 | Warning | TLS handshake failed (no or unacceptable certificate, protocol error, timeout) |
+| 8020 | Warning | TLS handshake failed (no or unacceptable certificate, protocol error, timeout). The exception follows in a separate entry at level Debug. |
 | 8021 | Information | Secure connection established: remote endpoint, subject, thumbprint, role, TLS version, cipher suite |
 | 8022 | Warning | Request denied by the authorization (at most one entry per connection every 10 seconds) |
-| 8023 | Warning | Connection closed before the handshake because a limit was reached |
+| 8023 | Warning | Connection closed without being served, or handshake ended to make room, because a limit was reached |
 | 8024 | Information | Connection closed because the certificate expired or the session lifetime ended |
+
+Text that comes from a certificate (subject, role) is written with control characters made
+visible (`\u000A`) and cut after 256 characters, so that a certificate cannot forge log entries.
+The entries 8020 and 8023 can be caused by any host that reaches the port; at most 20 of each are
+written in 10 seconds, and the next entry tells how many were left out. An exception thrown by
+the logger is swallowed.
 
 ### Revoked certificates
 
@@ -233,7 +241,9 @@ Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 - `IntermediateCertificates` – Zwischen-CA-Zertifikate, die zusammen mit dem eigenen Zertifikat gesendet werden (nur net8.0).
 - `RevocationMode` – ob und wie gesperrte Zertifikate erkannt werden: `NoCheck` (Standard), `Online` oder `Offline` mit `RevocationLists` (siehe „Gesperrte Zertifikate").
 - `HandshakeTimeout` – hängenden TLS-Handshake abbrechen (Standard: 10 Sekunden).
-- `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (Server) – wie viele Handshakes gleichzeitig laufen dürfen, insgesamt und je Gegenadresse (Standard: 32 und 4).
+- `MaxPendingHandshakes`, `MaxPendingHandshakesPerAddress` (Server) – wie viele Handshakes gleichzeitig laufen dürfen, insgesamt und je Gegenadresse (Standard: 32 und 4). Ist eine Grenze erreicht, wird der älteste laufende Handshake beendet und macht der neuen Verbindung Platz; Verbindungen, die nur offen gehalten werden, können so keine anderen Clients aussperren. Bei IPv6 zählt ein /64-Netz als eine Adresse.
+- `ModbusTcpServer.MaxConnections`, `MaxConnectionsPerAddress` – wie viele Verbindungen gleichzeitig bedient werden, insgesamt (Standard: 100) und je Gegenadresse (Standard: keine Grenze). Bediente Verbindungen machen neuen nie Platz.
+- `ModbusTcpServer.SendTimeout` – wie lange ein Client brauchen darf, um eine Antwort abzunehmen, bevor seine Verbindung geschlossen wird (Standard: 5 Sekunden).
 - `MaxSessionLifetime` (Server) – Verbindung nach dieser Zeit schließen, damit der Client erneut ein gültiges Zertifikat vorlegen muss (Standard: keine Grenze; eine Verbindung endet immer, wenn das Client-Zertifikat abläuft).
 - `EnforceSpecCipherSuites` – auf moderne, spec-konforme Cipher-Suites beschränken (nur net8.0 + nicht-Windows; Standard: false).
 - `TargetHost` (Client) – Hostname für die TLS-Prüfung.
@@ -270,11 +280,17 @@ Sicherheitsrelevante Einträge tragen feste Ereigniskennungen (`ModbusSecurityEv
 
 | Id | Level | Bedeutung |
 |---|---|---|
-| 8020 | Warning | TLS-Handshake fehlgeschlagen (kein oder unzulässiges Zertifikat, Protokollfehler, Zeitüberschreitung) |
+| 8020 | Warning | TLS-Handshake fehlgeschlagen (kein oder unzulässiges Zertifikat, Protokollfehler, Zeitüberschreitung). Die Exception folgt in einem eigenen Eintrag mit Level Debug. |
 | 8021 | Information | Gesicherte Verbindung aufgebaut: Gegenstelle, Betreff, Fingerabdruck, Rolle, TLS-Version, Cipher-Suite |
 | 8022 | Warning | Anfrage von der Autorisierung abgelehnt (höchstens ein Eintrag je Verbindung alle 10 Sekunden) |
-| 8023 | Warning | Verbindung vor dem Handshake geschlossen, weil eine Grenze erreicht war |
+| 8023 | Warning | Verbindung nicht bedient oder Handshake beendet, um Platz zu machen, weil eine Grenze erreicht war |
 | 8024 | Information | Verbindung geschlossen, weil das Zertifikat abgelaufen oder die Sitzungsdauer erreicht ist |
+
+Text aus einem Zertifikat (Betreff, Rolle) wird mit sichtbar gemachten Steuerzeichen (`\u000A`)
+geschrieben und nach 256 Zeichen abgeschnitten, damit ein Zertifikat keine Log-Einträge fälschen
+kann. Die Einträge 8020 und 8023 kann jeder Host auslösen, der den Port erreicht; von jedem werden
+höchstens 20 in 10 Sekunden geschrieben, und der nächste Eintrag nennt die Zahl der ausgelassenen.
+Wirft der Logger eine Exception, wird sie verschluckt.
 
 ### Gesperrte Zertifikate
 
