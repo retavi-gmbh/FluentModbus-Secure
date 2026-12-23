@@ -38,29 +38,21 @@ internal class ModbusRtuRequestHandler : ModbusRequestHandler, IDisposable
 
     #region Methods
 
-    internal override async Task ReceiveRequestAsync()
+    // The serial line is the only connection of this server. A response that could not be
+    // written (for example a write timeout) must not end it.
+    protected override bool IsSendFailureFatal => false;
+
+    protected override void OnSendFailed(Exception exception)
     {
-        if (CancellationToken.IsCancellationRequested)
-            return;
+        _logger.LogDebug(exception, "The response could not be sent");
+    }
 
-        IsReady = false;
+    protected override void OnConnectionFailed(Exception exception)
+    {
+        if (!CancellationToken.IsCancellationRequested)
+            _logger.LogDebug(exception, "The connection will be closed");
 
-        try
-        {
-            if (await TryReceiveRequestAsync())
-            {
-                IsReady = true; // WriteResponse() can be called only when IsReady = true
-
-                if (ModbusServer.IsAsynchronous)
-                    WriteResponse();
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "The connection will be closed");
-            
-            CancelToken();
-        }
+        base.OnConnectionFailed(exception);
     }
 
     protected override int WriteFrame(Action extendFrame)
@@ -84,12 +76,15 @@ internal class ModbusRtuRequestHandler : ModbusRequestHandler, IDisposable
         return frameLength + 2;
     }
 
-    protected override void OnResponseReady(int frameLength)
+    protected override Task SendResponseAsync(int frameLength)
     {
+        // a serial port has a write timeout of its own
         _serialPort.Write(FrameBuffer.Buffer, 0, frameLength);
+
+        return Task.CompletedTask;
     }
 
-    private async Task<bool> TryReceiveRequestAsync()
+    protected override async Task<bool> TryReceiveRequestAsync()
     {
         // Whenever the serial port has a read timeout set, a TimeoutException might
         // occur which is catched immediately. The reason is that - opposed to the TCP
@@ -103,7 +98,7 @@ internal class ModbusRtuRequestHandler : ModbusRequestHandler, IDisposable
         {               
             while (true)
             {
-                Length += await _serialPort.ReadAsync(FrameBuffer.Buffer, Length, FrameBuffer.Buffer.Length - Length, CancellationToken);
+                Length += await _serialPort.ReadAsync(FrameBuffer.Buffer, Length, FrameBuffer.Buffer.Length - Length, CancellationToken).ConfigureAwait(false);
 
                 // full frame received
                 if (ModbusUtils.DetectRequestFrame(255, FrameBuffer.Buffer.AsMemory(0, Length)))
@@ -126,6 +121,8 @@ internal class ModbusRtuRequestHandler : ModbusRequestHandler, IDisposable
         }
         catch (TimeoutException)
         {
+            // silence on the line: what has arrived so far is no frame; start again
+            Length = 0;
             return false;
         }
 
@@ -138,6 +135,9 @@ internal class ModbusRtuRequestHandler : ModbusRequestHandler, IDisposable
         
         else
         {
+            // A frame for another device on the bus. It must not stay in the buffer, and the
+            // caller goes on receiving: this server keeps listening for its own frames.
+            Length = 0;
             return false;
         }
     }

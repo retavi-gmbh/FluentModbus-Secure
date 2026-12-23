@@ -22,6 +22,12 @@ internal sealed class DuplexSerialPort : IModbusRtuSerialPort
     /// <summary>Called by the test: delivers a frame to the server.</summary>
     public void Send(byte[] frame) => _toServer.Add(frame);
 
+    /// <summary>Called by the test: the next read of the server ends with a timeout.</summary>
+    public void SendReadTimeout() => _toServer.Add(Array.Empty<byte>());
+
+    /// <summary>Called by the test: the next write of the server fails like a write timeout.</summary>
+    public volatile bool FailNextWrite;
+
     /// <summary>Called by the test: returns the next frame the server wrote, or <see langword="null"/>.</summary>
     public byte[]? Receive(TimeSpan timeout) => _fromServer.TryTake(out var frame, timeout) ? frame : null;
 
@@ -38,6 +44,10 @@ internal sealed class DuplexSerialPort : IModbusRtuSerialPort
         return Task.Run(() =>
         {
             var frame = _toServer.Take(token);
+
+            if (frame.Length == 0)
+                throw new TimeoutException();
+
             Buffer.BlockCopy(frame, 0, buffer, offset, frame.Length);
 
             return frame.Length;
@@ -45,7 +55,15 @@ internal sealed class DuplexSerialPort : IModbusRtuSerialPort
     }
 
     public void Write(byte[] buffer, int offset, int count)
-        => _fromServer.Add(buffer.AsSpan(offset, count).ToArray());
+    {
+        if (FailNextWrite)
+        {
+            FailNextWrite = false;
+            throw new TimeoutException();
+        }
+
+        _fromServer.Add(buffer.AsSpan(offset, count).ToArray());
+    }
 
     public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token)
     {

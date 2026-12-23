@@ -10,6 +10,7 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 
     private readonly TcpClient _tcpClient;
     private readonly Stream _networkStream;
+    private readonly ModbusTcpServer _tcpServer;
 
     // Non-null only for Modbus/TCP Security connections. Typed as 'object' so the field can live
     // in this non-gated file; the actual type (ModbusSecureSession) is only referenced from the
@@ -56,6 +57,7 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         _logger = logger;
         _tcpClient = tcpClient;
         _networkStream = networkStream;
+        _tcpServer = tcpServer;
         _session = session;
 
 #if !NETSTANDARD2_0
@@ -66,7 +68,7 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 
         _remoteEndPoint = remoteEndPoint.ToString();
         DisplayName = remoteEndPoint.Address.ToString();
-        CancellationToken.Register(() => _networkStream.Close());
+        CancellationToken.Register(CloseTransport);
 
         base.Start();
     }
@@ -93,29 +95,23 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 
     #region Methods
 
-    internal override async Task ReceiveRequestAsync()
+    protected override void OnConnectionFailed(Exception exception)
     {
-        if (CancellationToken.IsCancellationRequested)
-            return;
+        if (!CancellationToken.IsCancellationRequested)
+            _logger.LogDebug(exception, "The connection will be closed");
 
-        IsReady = false;
+        base.OnConnectionFailed(exception);
+    }
 
-        try
-        {
-            if (await TryReceiveRequestAsync())
-            {
-                IsReady = true; // WriteResponse() can be called only when IsReady = true
+    // Closing the socket ends a read or write that is in progress. The socket comes first: for
+    // a TLS connection the stream on top of it must not get the chance to wait for the peer.
+    private void CloseTransport()
+    {
+        try { _tcpClient.Close(); }
+        catch { /* ignore */ }
 
-                if (ModbusServer.IsAsynchronous)
-                    WriteResponse();
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "The connection will be closed");
-
-            CancelToken();
-        }
+        try { _networkStream.Dispose(); }
+        catch { /* ignore */ }
     }
 
     protected override int WriteFrame(Action extendFrame)
@@ -149,9 +145,35 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         return length;
     }
 
-    protected override void OnResponseReady(int frameLength)
+    protected override async Task SendResponseAsync(int frameLength)
     {
-        _networkStream.Write(FrameBuffer.Buffer, 0, frameLength);
+        // An asynchronous write does not hold a thread while the client does not read. A client
+        // that does not accept the response within the time limit loses its connection:
+        // otherwise it could keep the connection and the memory behind it for as long as it
+        // likes (the idle timeout only counts from its last request).
+        var writeTask = _networkStream.WriteAsync(FrameBuffer.Buffer, 0, frameLength, CancellationToken);
+
+        if (!writeTask.IsCompleted)
+        {
+            using var delayCts = new CancellationTokenSource();
+            var delayTask = Task.Delay(_tcpServer.SendTimeout, delayCts.Token);
+
+            if (await Task.WhenAny(writeTask, delayTask).ConfigureAwait(false) != writeTask)
+            {
+                // Closing the socket ends the write. It still uses the frame buffer, so it is
+                // awaited before the buffer may be given back.
+                CancelToken();
+
+                try { await writeTask.ConfigureAwait(false); }
+                catch { /* expected: the socket was closed */ }
+
+                throw new TimeoutException("The client did not accept the response in time.");
+            }
+
+            delayCts.Cancel();
+        }
+
+        await writeTask.ConfigureAwait(false);
     }
 
 #if !NETSTANDARD2_0
@@ -222,92 +244,95 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     }
 #endif
 
-    private async Task<bool> TryReceiveRequestAsync()
+    protected override async Task<bool> TryReceiveRequestAsync()
     {
         // Whenever the network stream has a read timeout set, a TimeoutException
-        // might occur which is catched later in ReceiveRequestAsync() where the token is
-        // cancelled. Up to 1 second later, the connection clean up method detects that the 
+        // might occur which ends the task of this handler; the token is cancelled.
+        // Up to 1 second later, the connection clean up method detects that the 
         // token has been cancelled and removes the client from the list of connectected
         // clients.
 
+        Length = 0;
+        _bytesFollowing = 0;
+
+        var received = 0;
+        var frameLength = 0;
+        var isParsed = false;
+
+        // bytes of the next request that arrived together with the previous one
+        if (_pendingLength > 0)
+        {
+            Buffer.BlockCopy(_pending!, 0, FrameBuffer.Buffer, 0, _pendingLength);
+            received = _pendingLength;
+            _pendingLength = 0;
+        }
+
         while (true)
         {
-            Length = 0;
-            _bytesFollowing = 0;
-
-            var received = 0;
-            var frameLength = 0;
-            var isParsed = false;
-
-            // bytes of the next request that arrived together with the previous one
-            if (_pendingLength > 0)
+            if (!isParsed && received >= MbapHeaderLength)
             {
-                Buffer.BlockCopy(_pending!, 0, FrameBuffer.Buffer, 0, _pendingLength);
-                received = _pendingLength;
-                _pendingLength = 0;
+                FrameBuffer.Reader.BaseStream.Seek(0, SeekOrigin.Begin);
+
+                // read MBAP header
+                _transactionIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();   // 00-01  Transaction Identifier
+                _protocolIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();      // 02-03  Protocol Identifier
+                _bytesFollowing = FrameBuffer.Reader.ReadUInt16Reverse();          // 04-05  Length
+                UnitIdentifier = FrameBuffer.Reader.ReadByte();                    // 06     Unit Identifier
+
+                // A stream that does not carry Modbus frames cannot be resynchronized, so
+                // the connection is closed (the exception ends the task of this handler).
+                if (_protocolIdentifier != 0)
+                    throw new InvalidDataException("The protocol identifier of the received frame is not zero.");
+
+                // the length counts the unit identifier, the function code and the data
+                if (_bytesFollowing < 2 || _bytesFollowing > ReceiveCapacity - 6)
+                    throw new InvalidDataException("The length field of the received frame is out of range.");
+
+                frameLength = 6 + _bytesFollowing;
+                isParsed = true;
             }
 
-            while (true)
-            {
-                if (!isParsed && received >= MbapHeaderLength)
-                {
-                    FrameBuffer.Reader.BaseStream.Seek(0, SeekOrigin.Begin);
+            // full frame received
+            if (isParsed && received >= frameLength)
+                break;
 
-                    // read MBAP header
-                    _transactionIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();   // 00-01  Transaction Identifier
-                    _protocolIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();      // 02-03  Protocol Identifier
-                    _bytesFollowing = FrameBuffer.Reader.ReadUInt16Reverse();          // 04-05  Length
-                    UnitIdentifier = FrameBuffer.Reader.ReadByte();                    // 06     Unit Identifier
+            // Read behind the bytes that are already there: a frame may arrive in several
+            // parts. Actually, CancellationToken is ignored - therefore:
+            // CancellationToken.Register(() => ...);
+            var partialLength = await _networkStream.ReadAsync(FrameBuffer.Buffer, received, ReceiveCapacity - received, CancellationToken).ConfigureAwait(false);
 
-                    // A stream that does not carry Modbus frames cannot be resynchronized, so
-                    // the connection is closed (the exception is handled in ReceiveRequestAsync).
-                    if (_protocolIdentifier != 0)
-                        throw new InvalidDataException("The protocol identifier of the received frame is not zero.");
+            if (partialLength == 0)
+                throw new EndOfStreamException("The connection was closed by the remote party.");
 
-                    // the length counts the unit identifier, the function code and the data
-                    if (_bytesFollowing < 2 || _bytesFollowing > ReceiveCapacity - 6)
-                        throw new InvalidDataException("The length field of the received frame is out of range.");
+            received += partialLength;
+        }
 
-                    frameLength = 6 + _bytesFollowing;
-                    isParsed = true;
-                }
+        // The response is written into the same buffer, so the beginning of a following
+        // request is set aside until this one has been answered.
+        if (received > frameLength)
+        {
+            _pending ??= new byte[ReceiveCapacity];
+            _pendingLength = received - frameLength;
+            Buffer.BlockCopy(FrameBuffer.Buffer, frameLength, _pending, 0, _pendingLength);
+        }
 
-                // full frame received
-                if (isParsed && received >= frameLength)
-                    break;
-
-                // Read behind the bytes that are already there: a frame may arrive in several
-                // parts. Actually, CancellationToken is ignored - therefore:
-                // CancellationToken.Register(() => ...);
-                var partialLength = await _networkStream.ReadAsync(FrameBuffer.Buffer, received, ReceiveCapacity - received, CancellationToken);
-
-                if (partialLength == 0)
-                    throw new EndOfStreamException("The connection was closed by the remote party.");
-
-                received += partialLength;
-            }
-
-            // The response is written into the same buffer, so the beginning of a following
-            // request is set aside until this one has been answered.
-            if (received > frameLength)
-            {
-                _pending ??= new byte[ReceiveCapacity];
-                _pendingLength = received - frameLength;
-                Buffer.BlockCopy(FrameBuffer.Buffer, frameLength, _pending, 0, _pendingLength);
-            }
-
+        // Make sure that the incoming frame is actually addressed to this server.
+        // If we have only one UnitIdentifier, and it is zero, then we accept all 
+        // incoming messages
+        if (ModbusServer.IsSingleZeroUnitMode || ModbusServer.UnitIdentifiers.Contains(UnitIdentifier))
+        {
             Length = frameLength;
             FrameBuffer.Reader.BaseStream.Seek(MbapHeaderLength, SeekOrigin.Begin);
+
+            // Only a request this server answers counts as activity: a connection that sends
+            // nothing but frames for other units is closed by the idle timeout.
             LastRequest.Restart();
 
-            // Make sure that the incoming frame is actually addressed to this server.
-            // If we have only one UnitIdentifier, and it is zero, then we accept all 
-            // incoming messages
-            if (ModbusServer.IsSingleZeroUnitMode || ModbusServer.UnitIdentifiers.Contains(UnitIdentifier))
-                return true;
-
-            // a frame for another unit is ignored; wait for the next one
+            return true;
         }
+
+        // A frame for another unit is ignored; the caller receives the next one.
+        return false;
     }
 
     #endregion
@@ -321,19 +346,20 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         if (!_disposedValue)
         {
             if (disposing)
-            {
-                // Dispose the (possibly SslStream) transport first, then the TcpClient. Disposing
-                // the SslStream best-effort; the socket close below guarantees resource release.
-                try { _networkStream.Dispose(); }
-                catch { /* ignore */ }
-
-                _tcpClient.Close();
-
-                // For secure connections, release the per-connection client certificate handle.
-                (_session as IDisposable)?.Dispose();
-            }
+                CloseTransport();
 
             _disposedValue = true;
+
+            // waits for a request that is being processed
+            base.Dispose(disposing);
+
+            // For secure connections, release the per-connection client certificate handle. Not
+            // before the last request has been processed: the validator of the application gets
+            // this certificate.
+            if (disposing)
+                (_session as IDisposable)?.Dispose();
+
+            return;
         }
 
         base.Dispose(disposing);

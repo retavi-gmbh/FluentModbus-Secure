@@ -207,21 +207,9 @@ public class ModbusRtuServer : ModbusServer
     {
         lock (Lock)
         {
-            if (RequestHandler is not null && RequestHandler.IsReady)
-            {
-                try
-                {
-                    if (RequestHandler.Length > 0)
-                        RequestHandler.WriteResponse();
-                }
-                catch (Exception ex)
-                {
-                    // a failed response must not end the processing of later requests
-                    Logger.LogDebug(ex, "The response could not be sent");
-                }
-
-                _ = RequestHandler.ReceiveRequestAsync();
-            }
+            // The request is processed here, under the lock. The response is sent and the next
+            // request is received on another thread.
+            RequestHandler?.ProcessRequestAndContinue();
         }
     }
 

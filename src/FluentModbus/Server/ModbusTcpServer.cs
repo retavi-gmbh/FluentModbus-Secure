@@ -62,9 +62,15 @@ public partial class ModbusTcpServer : ModbusServer
     public TimeSpan ConnectionTimeout { get; set; } = DefaultConnectionTimeout;
 
     /// <summary>
-    /// Gets or sets the maximum number of concurrent client connections. A value of zero means there is no limit.
+    /// Gets or sets the time a client is given to accept a response. A client that sends requests
+    /// but does not read the responses loses its connection after this time. Default is 5 seconds.
     /// </summary>
-    public int MaxConnections { get; set; } = 0;
+    public TimeSpan SendTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Gets or sets the maximum number of concurrent client connections. A value of zero means there is no limit. Default is 100.
+    /// </summary>
+    public int MaxConnections { get; set; } = 100;
 
     /// <summary>
     /// Gets the number of currently connected clients.
@@ -468,25 +474,13 @@ public partial class ModbusTcpServer : ModbusServer
     {
         lock (Lock)
         {
+            // Only the processing of the requests happens here, under the lock. Each handler
+            // sends its response and receives its next request on another thread, so that a
+            // client that does not read cannot hold up the other connections.
             foreach (var requestHandler in RequestHandlers)
             {
-                if (requestHandler.IsReady)
-                {
-                    try
-                    {
-                        if (requestHandler.Length > 0)
-                            requestHandler.WriteResponse();
-
-                        _ = requestHandler.ReceiveRequestAsync();
-                    }
-                    catch (Exception ex)
-                    {
-                        // For example the client is gone and the response cannot be sent. Only
-                        // this connection ends; the other connections keep being served.
-                        Logger.LogDebug(ex, "The connection will be closed");
-                        requestHandler.CancelToken();
-                    }
-                }
+                if (requestHandler.IsReady && !requestHandler.CancellationToken.IsCancellationRequested)
+                    requestHandler.ProcessRequestAndContinue();
             }
         }
     }

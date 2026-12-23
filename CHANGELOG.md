@@ -63,6 +63,28 @@
 - Modbus/TCP Security, server: a connection is closed when the client certificate expires, and
   optionally after `MaxSessionLifetime`. Before, a certificate was only checked at the handshake.
 
+- TCP server: a client that sent requests but did not read the responses stopped a synchronous
+  server completely (also `Stop()`) and held one thread per connection of an asynchronous server.
+  Responses are now sent without blocking a thread and outside the server lock, and a client that
+  does not accept a response within `ModbusTcpServer.SendTimeout` (new, default 5 seconds) loses
+  its connection.
+- TCP server, synchronous operation: when a response could not be sent, the rest of the request
+  could be processed as another request at the next `Update()`. A request is now processed
+  exactly once.
+- RTU server, synchronous operation: after a frame for another unit or a read timeout the server
+  never answered again. It now keeps listening.
+- Server: the exception response to a function code of 0x80 or above lost the error bit (0x83 was
+  answered as function code 0x03).
+
+### Changed behaviour
+- TCP server: `MaxConnections` is 100 by default (before: no limit). Set it to zero for no limit.
+- TCP server: only requests the server answers reset the idle timeout (`ConnectionTimeout`). A
+  connection that only sends frames for unit identifiers the server does not serve is closed.
+- TCP server, synchronous operation: `Update()` processes the waiting requests; the responses are
+  sent right afterwards on other threads instead of inside `Update()`'s processing.
+- RTU server: a response that cannot be written (for example a write timeout) no longer stops an
+  asynchronous server.
+
 ### Bug fixes
 - Server: `StartSecure` with invalid options no longer leaves a listener behind that holds the port.
 - Server: a failed accept no longer ends the accept loop; before, the server stayed up but took

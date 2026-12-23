@@ -7,8 +7,13 @@ internal abstract class ModbusRequestHandler : IDisposable
 {
     #region Fields
 
+    // How long Dispose() waits for the task that sends and receives. The task ends as soon as
+    // the transport is closed; the limit only protects against a transport that never returns.
+    private static readonly TimeSpan _taskEndTimeout = TimeSpan.FromSeconds(10);
+
     private CancellationTokenSource _cts;
     private Task? _task;
+    private volatile bool _isReady;
 
     #endregion
 
@@ -20,7 +25,6 @@ internal abstract class ModbusRequestHandler : IDisposable
         FrameBuffer = new ModbusFrameBuffer(bufferSize);
 
         LastRequest = Stopwatch.StartNew();
-        IsReady = true;
 
         _cts = new CancellationTokenSource();
         CancellationToken = _cts.Token;
@@ -36,7 +40,15 @@ internal abstract class ModbusRequestHandler : IDisposable
 
     public int Length { get; protected set; }
 
-    public bool IsReady { get; protected set; }
+    /// <summary>
+    /// Synchronous operation only: whether a received request waits to be processed. While this
+    /// is <see langword="false"/>, the handler sends a response or receives the next request.
+    /// </summary>
+    public bool IsReady
+    {
+        get => _isReady;
+        private set => _isReady = value;
+    }
 
     public CancellationToken CancellationToken { get; }
 
@@ -79,16 +91,49 @@ internal abstract class ModbusRequestHandler : IDisposable
         _cts.Cancel();
     }
 
-    public void WriteResponse()
+    /// <summary>
+    /// Synchronous operation only: processes the request that waits in the buffer and then - on
+    /// another thread - sends the response and receives the next request. Called by the server
+    /// under its lock. Sending and receiving never happen under that lock: a client that does
+    /// not read its responses must not be able to stop the server.
+    /// </summary>
+    public void ProcessRequestAndContinue()
+    {
+        if (!IsReady)
+            return;
+
+        // not ready before anything else: the request must never be processed twice
+        IsReady = false;
+
+        int frameLength;
+
+        try
+        {
+            frameLength = ProcessRequest();
+        }
+        catch (Exception ex)
+        {
+            OnConnectionFailed(ex);
+            return;
+        }
+
+        Continue(frameLength);
+    }
+
+    /// <summary>
+    /// Processes the request in the buffer and writes the response frame into the same buffer.
+    /// </summary>
+    /// <returns>The length of the response frame, or zero if no response is to be sent.</returns>
+    private int ProcessRequest()
     {
         int frameLength;
         Action processingMethod;
 
-        if (!IsResponseRequired)
-            return;
-
-        if (!(IsReady && Length > 0))
-            throw new Exception(ErrorMessage.ModbusTcpRequestHandler_NoValidRequestAvailable);
+        if (!IsResponseRequired || Length <= 0)
+        {
+            Length = 0;
+            return 0;
+        }
 
         var rawFunctionCode = FrameBuffer.Reader.ReadByte();                                              // 07     Function Code
 
@@ -176,10 +221,40 @@ internal abstract class ModbusRequestHandler : IDisposable
             frameLength = WriteFrame(processingMethod);
         }
 
-        OnResponseReady(frameLength);
+        // the request has been consumed
+        Length = 0;
+
+        return frameLength;
     }
 
-    internal abstract Task ReceiveRequestAsync();
+    /// <summary>
+    /// Receives data until a complete request frame has arrived.
+    /// </summary>
+    /// <returns><see langword="true"/> if the request is addressed to this server; <see langword="false"/> if there is nothing to process yet (for example a frame for another unit) and receiving should go on.</returns>
+    protected abstract Task<bool> TryReceiveRequestAsync();
+
+    /// <summary>
+    /// Sends the response frame in the buffer. Must not block a thread while the peer does not
+    /// accept the data, and must end with an exception if it does not accept it in time.
+    /// </summary>
+    protected abstract Task SendResponseAsync(int frameLength);
+
+    /// <summary>
+    /// Whether an exception while sending a response ends the connection. A serial line has only
+    /// this one connection, so there a failed response is logged and receiving goes on.
+    /// </summary>
+    protected virtual bool IsSendFailureFatal => true;
+
+    /// <summary>Called when a response could not be sent and the connection stays open.</summary>
+    protected virtual void OnSendFailed(Exception exception)
+    {
+    }
+
+    /// <summary>Called once when the connection cannot be used anymore.</summary>
+    protected virtual void OnConnectionFailed(Exception exception)
+    {
+        CancelToken();
+    }
 
     /// <summary>
     /// Determines whether the current connection is allowed to invoke the given function code.
@@ -269,19 +344,74 @@ internal abstract class ModbusRequestHandler : IDisposable
     {
         if (ModbusServer.IsAsynchronous)
         {
+            // receive, process and respond in a loop
             _task = Task.Run(async () =>
             {
-                while (!CancellationToken.IsCancellationRequested)
+                var frameLength = 0;
+
+                try
                 {
-                    await ReceiveRequestAsync();
+                    while (true)
+                    {
+                        await SendAndReceiveAsync(frameLength).ConfigureAwait(false);
+                        frameLength = ProcessRequest();
+                    }
                 }
-            }, CancellationToken);
+                catch (Exception ex)
+                {
+                    OnConnectionFailed(ex);
+                }
+            });
+        }
+        else
+        {
+            // receive the first request; it is processed when the application calls Update()
+            Continue(frameLength: 0);
+        }
+    }
+
+    // Synchronous operation: sends the response and receives the next request on another thread.
+    private void Continue(int frameLength)
+    {
+        _task = Task.Run(async () =>
+        {
+            try
+            {
+                await SendAndReceiveAsync(frameLength).ConfigureAwait(false);
+                IsReady = true;
+            }
+            catch (Exception ex)
+            {
+                OnConnectionFailed(ex);
+            }
+        });
+    }
+
+    // Sends the response (if there is one) and receives until a request for this server is there.
+    private async Task SendAndReceiveAsync(int frameLength)
+    {
+        if (frameLength > 0)
+        {
+            try
+            {
+                await SendResponseAsync(frameLength).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!IsSendFailureFatal && !CancellationToken.IsCancellationRequested)
+            {
+                OnSendFailed(ex);
+            }
+        }
+
+        while (true)
+        {
+            CancellationToken.ThrowIfCancellationRequested();
+
+            if (await TryReceiveRequestAsync().ConfigureAwait(false))
+                return;
         }
     }
 
     protected abstract int WriteFrame(Action extendFrame);
-
-    protected abstract void OnResponseReady(int frameLength);
 
     private void WriteExceptionResponse(ModbusFunctionCode functionCode, ModbusExceptionCode exceptionCode)
     {
@@ -290,7 +420,9 @@ internal abstract class ModbusRequestHandler : IDisposable
 
     private void WriteExceptionResponse(byte rawFunctionCode, ModbusExceptionCode exceptionCode)
     {
-        FrameBuffer.Writer.Write((byte)(ModbusFunctionCode.Error + rawFunctionCode));
+        // The error flag is the highest bit. For a function code that already has it set (which
+        // no request may use) the sum would overflow and name another function code.
+        FrameBuffer.Writer.Write((byte)(rawFunctionCode | (byte)ModbusFunctionCode.Error));
         FrameBuffer.Writer.Write((byte)exceptionCode);
     }
 
@@ -701,21 +833,24 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             if (disposing)
             {
-                if (ModbusServer.IsAsynchronous)
-                {
-                    CancelToken();
+                CancelToken();
 
-                    try
-                    {
-                        _task?.Wait();
-                    }
-                    catch (Exception ex) when (ex.InnerException.GetType() == typeof(TaskCanceledException))
-                    {
-                        // Actually, TaskCanceledException is not expected because it is catched in ReceiveRequestAsync() method.
-                    }
+                // The task sends from and receives into the frame buffer. The buffer goes back to
+                // the pool only after the task has ended; otherwise a late receive could write
+                // into a buffer that already belongs to someone else.
+                var hasEnded = true;
+
+                try
+                {
+                    hasEnded = _task is null || _task.Wait(_taskEndTimeout);
+                }
+                catch (Exception)
+                {
+                    // the task has ended with an exception
                 }
 
-                FrameBuffer.Dispose();
+                if (hasEnded)
+                    FrameBuffer.Dispose();
             }
 
             _disposedValue = true;
