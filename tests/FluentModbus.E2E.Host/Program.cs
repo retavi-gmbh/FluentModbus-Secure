@@ -152,7 +152,7 @@ static int RunClient(HostOptions options)
     var securityOptions = new ModbusTcpClientSecurityOptions
     {
         TrustedRootCertificates = LoadPemCollection(options.Get("ca")),
-        TargetHost = options.GetOrDefault("target-host", "localhost")
+        TargetHost = options.Has("no-target-host") ? null : options.GetOrDefault("target-host", "localhost")
     };
 
     if (options.Has("pfx"))

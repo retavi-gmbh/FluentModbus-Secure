@@ -69,13 +69,28 @@ If the client is not allowed to do something, the call throws a `ModbusException
 
 - `SslProtocols` – TLS version (default: TLS 1.2, plus TLS 1.3 on net8.0).
 - `RequireClientCertificate` (server) – require mutual TLS (default: true).
-- `DenyByDefault` (server) – reject clients with no role and reject everything if no `Authorize` is set (default: false).
+- `DenyByDefault` (server) – reject clients with no role and require an `Authorize` callback (default: true).
+- `UseSystemTrustStore` (server) – validate client certificates against the operating system's store when no `TrustedRootCertificates` are set (default: false; the server refuses to start without a trust decision).
+- `IntermediateCertificates` – intermediate CA certificates to send along with your own certificate (net8.0 only).
 - `CheckCertificateRevocation` – check if a certificate was revoked (default: false).
 - `HandshakeTimeout` – abort a stalled TLS handshake (default: 10 seconds).
 - `EnforceSpecCipherSuites` – limit to modern, spec-compliant cipher suites (net8.0 + non-Windows only; default: false).
 - `TargetHost` (client) – host name for the TLS check.
-- `ValidateServerName` (client) – also require the server certificate name to match `TargetHost` (default: false).
+- `ValidateServerName` (client) – require the server certificate name to match `TargetHost`, or the IP address you connect to (default: true).
 - `RemoteCertificateValidationCallback` – your own certificate check (replaces the built-in one).
+
+### What a certificate must contain
+
+- **Server certificate:** a subject alternative name with the host name or IP address the clients
+  connect to. If it has an extended key usage, it must include *server authentication*.
+- **Client certificate:** if it has an extended key usage, it must include *client authentication*.
+  The role extension must be a single, non-empty `UTF8String`; a certificate with a broken role
+  extension is refused.
+- Certificates issued by an intermediate CA: set `IntermediateCertificates` on the side that owns
+  the certificate, so the other side can build the chain to the root it trusts.
+- Other implementations may be stricter. Python 3.13, for example, requires the subject and
+  authority key identifier extensions on every certificate below the root.
+- Only TLS 1.2 and TLS 1.3 can be enabled.
 
 ### Full example
 
@@ -142,13 +157,29 @@ Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 
 - `SslProtocols` – TLS-Version (Standard: TLS 1.2, plus TLS 1.3 auf net8.0).
 - `RequireClientCertificate` (Server) – gegenseitiges TLS erzwingen (Standard: true).
-- `DenyByDefault` (Server) – Clients ohne Rolle ablehnen und ohne `Authorize` alles ablehnen (Standard: false).
+- `DenyByDefault` (Server) – Clients ohne Rolle ablehnen und einen `Authorize`-Callback verlangen (Standard: true).
+- `UseSystemTrustStore` (Server) – Client-Zertifikate gegen den Speicher des Betriebssystems prüfen, wenn keine `TrustedRootCertificates` gesetzt sind (Standard: false; ohne Vertrauensentscheidung startet der Server nicht).
+- `IntermediateCertificates` – Zwischen-CA-Zertifikate, die zusammen mit dem eigenen Zertifikat gesendet werden (nur net8.0).
 - `CheckCertificateRevocation` – prüfen, ob ein Zertifikat gesperrt wurde (Standard: false).
 - `HandshakeTimeout` – hängenden TLS-Handshake abbrechen (Standard: 10 Sekunden).
 - `EnforceSpecCipherSuites` – auf moderne, spec-konforme Cipher-Suites beschränken (nur net8.0 + nicht-Windows; Standard: false).
 - `TargetHost` (Client) – Hostname für die TLS-Prüfung.
-- `ValidateServerName` (Client) – zusätzlich verlangen, dass der Server-Zertifikatsname zu `TargetHost` passt (Standard: false).
+- `ValidateServerName` (Client) – verlangen, dass der Name im Server-Zertifikat zu `TargetHost` passt, oder zur IP-Adresse, zu der verbunden wird (Standard: true).
 - `RemoteCertificateValidationCallback` – eigene Zertifikatsprüfung (ersetzt die eingebaute).
+
+### Was ein Zertifikat enthalten muss
+
+- **Server-Zertifikat:** ein Subject Alternative Name mit dem Hostnamen oder der IP-Adresse, zu der
+  die Clients verbinden. Hat es eine erweiterte Schlüsselverwendung, muss sie *Serverauthentifizierung*
+  enthalten.
+- **Client-Zertifikat:** Hat es eine erweiterte Schlüsselverwendung, muss sie *Clientauthentifizierung*
+  enthalten. Die Rollen-Erweiterung muss ein einzelner, nicht leerer `UTF8String` sein; ein Zertifikat
+  mit fehlerhafter Rollen-Erweiterung wird abgelehnt.
+- Zertifikate einer Zwischen-CA: `IntermediateCertificates` auf der Seite setzen, der das Zertifikat
+  gehört, damit die Gegenseite die Kette bis zu ihrer vertrauten Root bilden kann.
+- Andere Implementierungen können strenger sein. Python 3.13 verlangt zum Beispiel die Erweiterungen
+  Subject Key Identifier und Authority Key Identifier auf jedem Zertifikat unterhalb der Root.
+- Es lassen sich nur TLS 1.2 und TLS 1.3 aktivieren.
 
 ### Vollständiges Beispiel
 

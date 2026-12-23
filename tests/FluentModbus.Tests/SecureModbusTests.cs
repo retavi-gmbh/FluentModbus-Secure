@@ -16,7 +16,9 @@ public class SecureModbusTests : IClassFixture<XUnitFixture>
             Certificate = serverCertificate,
             TrustedRootCertificates = new X509Certificate2Collection { rootCa },
             RequireClientCertificate = true,
-            Authorize = authorize
+
+            // an authorization callback is mandatory; tests that are not about roles allow everything
+            Authorize = authorize ?? (_ => true)
         };
     }
 

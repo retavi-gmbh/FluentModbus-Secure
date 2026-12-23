@@ -1,4 +1,5 @@
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using FluentModbus;
 
 // Maps command line options of the host to the security options of the library. Kept in one place
@@ -7,8 +8,15 @@ internal static class HostSecurity
 {
     public static void ApplyServerOptions(ModbusTcpServerSecurityOptions securityOptions, HostOptions options)
     {
-        if (options.Has("deny-by-default"))
-            securityOptions.DenyByDefault = true;
+        // Clients without a role are rejected by default; this lets them reach the callback.
+        if (options.Has("allow-null-role"))
+            securityOptions.DenyByDefault = false;
+
+        if (options.Has("intermediate"))
+            securityOptions.IntermediateCertificates = LoadPem(options.Get("intermediate"));
+
+        // An authorization callback is mandatory. Without --authorize-roles everything is allowed.
+        securityOptions.Authorize = _ => true;
 
         if (options.Has("no-client-certificate"))
             securityOptions.RequireClientCertificate = false;
@@ -45,10 +53,20 @@ internal static class HostSecurity
 
     public static void ApplyClientOptions(ModbusTcpClientSecurityOptions securityOptions, HostOptions options)
     {
-        if (options.Has("validate-server-name"))
-            securityOptions.ValidateServerName = true;
+        if (options.Has("no-server-name-check"))
+            securityOptions.ValidateServerName = false;
+
+        if (options.Has("intermediate"))
+            securityOptions.IntermediateCertificates = LoadPem(options.Get("intermediate"));
 
         if (options.Has("tls12-only"))
             securityOptions.SslProtocols = SslProtocols.Tls12;
+    }
+
+    private static X509Certificate2Collection LoadPem(string path)
+    {
+        var collection = new X509Certificate2Collection();
+        collection.ImportFromPemFile(path);
+        return collection;
     }
 }

@@ -149,6 +149,53 @@ public class OpenSslTests : IClassFixture<PkiFixture>
     }
 
     [SkippableTheory]
+    [InlineData("server-usage-as-client")]  // issued for server authentication only
+    [InlineData("bad-role")]                // role extension with trailing bytes
+    [InlineData("rogue")]                   // issued by an unknown CA
+    public void UnacceptableClientCertificate_NoResponse(string certificate)
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--allow-null-role");
+
+        var result = Programs.RunOpenSslClient(_pki, port, certificate, new[] { "-tls1_2" }, ReadRegister10);
+
+        Assert.Empty(result.Received);
+    }
+
+    [SkippableFact]
+    public void TwoLevelPki_ServerSendsItsChainAndAcceptsAClientChain()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServerWithCertificate(_pki, port, "server-2", "--intermediate", _pki.Pem("intermediate"));
+
+        // OpenSSL knows the root only and aborts the handshake if it cannot build the chain
+        var result = Programs.RunOpenSslClient(_pki, port, "operator-2", new[] { "-verify_return_error" }, ReadRegister10);
+
+        Assert.Contains("Verification: OK", result.Diagnostics);
+        Assert.Equal(11, result.Received.Length);
+    }
+
+    [SkippableFact]
+    public void TwoLevelPki_WithoutTheIntermediateTheChainCannotBeBuilt()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+
+        // the server does not send the intermediate certificate
+        using var server = Programs.StartServerWithCertificate(_pki, port, "server-2");
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator-2", new[] { "-verify_return_error" }, ReadRegister10);
+
+        Assert.Empty(result.Received);
+        Assert.NotEqual(0, result.ExitCode);
+    }
+
+    [SkippableTheory]
     [InlineData("-tls1_2")]
     [InlineData("-tls1_3")]
     public void WithoutClientCertificate_NoResponse(string argument)

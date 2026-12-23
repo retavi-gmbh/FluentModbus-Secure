@@ -57,6 +57,8 @@ public partial class ModbusTcpClient
         if (securityOptions is null)
             throw new ArgumentNullException(nameof(securityOptions));
 
+        ModbusTls.ValidateClientOptions(securityOptions);
+
         var targetHost = securityOptions.TargetHost ?? remoteEndpoint.Address.ToString();
 
         Initialize(

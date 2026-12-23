@@ -52,10 +52,11 @@ public partial class ModbusTcpServer
         if (securityOptions is null)
             throw new ArgumentNullException(nameof(securityOptions));
 
-        if (securityOptions.Certificate is null)
-            throw new ArgumentException("A server certificate (including its private key) is required for Modbus/TCP Security.", nameof(securityOptions));
+        ModbusTls.ValidateServerOptions(securityOptions);
 
-        Start(tcpClientProvider, leaveOpen, tcpClient => ModbusTls.UpgradeServerAsync(tcpClient, securityOptions));
+        var serverContext = ModbusTls.CreateServerContext(securityOptions);
+
+        Start(tcpClientProvider, leaveOpen, tcpClient => ModbusTls.UpgradeServerAsync(tcpClient, securityOptions, serverContext));
     }
 }
 #endif

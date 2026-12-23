@@ -17,6 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\TestPki.cs" Link="Support\TestPki.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\FluentModbus\FluentModbus.csproj" />
   </ItemGroup>
 

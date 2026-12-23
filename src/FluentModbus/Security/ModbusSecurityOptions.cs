@@ -36,6 +36,14 @@ public abstract class ModbusTcpSecurityOptions
     public X509Certificate2Collection? TrustedRootCertificates { get; set; }
 
     /// <summary>
+    /// Intermediate CA certificates that are sent to the peer together with <see cref="Certificate"/>,
+    /// so that the peer can build the chain up to a root it trusts. Needed when the certificate was
+    /// not issued by the root CA directly. Only supported on net8.0; setting it on netstandard2.1
+    /// throws a <see cref="PlatformNotSupportedException"/> when the connection is set up.
+    /// </summary>
+    public X509Certificate2Collection? IntermediateCertificates { get; set; }
+
+    /// <summary>
     /// Whether the peer certificate's revocation status is checked online. Default is
     /// <see langword="false"/> because many OT networks have no internet access and online checks
     /// can be a denial-of-service vector.
@@ -76,14 +84,20 @@ public sealed class ModbusTcpClientSecurityOptions : ModbusTcpSecurityOptions
     public string? TargetHost { get; set; }
 
     /// <summary>
-    /// When <see langword="true"/>, the server certificate's name (SAN/CN) must match
-    /// <see cref="TargetHost"/> in addition to chaining to a trusted root. This only applies to the
-    /// built-in validation used together with <see cref="ModbusTcpSecurityOptions.TrustedRootCertificates"/>;
-    /// it is ignored when a custom <see cref="ModbusTcpSecurityOptions.RemoteCertificateValidationCallback"/>
-    /// is set, or when relying on the operating system trust store (which always checks the name).
-    /// Default is <see langword="false"/>.
+    /// When <see langword="true"/> (default), the server certificate's name (subject alternative
+    /// name) must match <see cref="TargetHost"/> in addition to chaining to a trusted root. When
+    /// connecting by IP address without a <see cref="TargetHost"/>, the certificate needs a
+    /// matching IP address entry.
+    /// <para>
+    /// Turning this off means that every certificate of the trusted CA that is valid for server
+    /// authentication is accepted as the server, whatever device it was issued to.
+    /// </para>
+    /// This only applies to the built-in validation used together with
+    /// <see cref="ModbusTcpSecurityOptions.TrustedRootCertificates"/>; it is ignored when a custom
+    /// <see cref="ModbusTcpSecurityOptions.RemoteCertificateValidationCallback"/> is set, or when
+    /// relying on the operating system trust store (which always checks the name).
     /// </summary>
-    public bool ValidateServerName { get; set; } = false;
+    public bool ValidateServerName { get; set; } = true;
 }
 
 /// <summary>
@@ -98,22 +112,33 @@ public sealed class ModbusTcpServerSecurityOptions : ModbusTcpSecurityOptions
     public bool RequireClientCertificate { get; set; } = true;
 
     /// <summary>
+    /// Allows client certificates to be validated against the trust store of the operating system
+    /// when neither <see cref="ModbusTcpSecurityOptions.TrustedRootCertificates"/> nor a
+    /// <see cref="ModbusTcpSecurityOptions.RemoteCertificateValidationCallback"/> is set. Default is
+    /// <see langword="false"/>: the server then refuses to start without an explicit trust
+    /// decision, because the system store usually contains public CAs and every certificate issued
+    /// by one of them would be a valid client.
+    /// </summary>
+    public bool UseSystemTrustStore { get; set; } = false;
+
+    /// <summary>
     /// An optional role-based authorization callback. It receives the authenticated client's role
     /// (from the certificate role extension) together with the requested function code and returns
     /// <see langword="true"/> to allow the request or <see langword="false"/> to reject it with the
-    /// Modbus exception code 0x01 (Illegal Function). When <see langword="null"/>, all authenticated
-    /// clients are allowed to invoke every function code.
+    /// Modbus exception code 0x01 (Illegal Function). Required unless <see cref="DenyByDefault"/>
+    /// is turned off.
     /// </summary>
     public Func<ModbusAuthorizationContext, bool>? Authorize { get; set; }
 
     /// <summary>
-    /// When <see langword="true"/>, requests are denied unless explicitly allowed: a client with no
-    /// role (NULL role) is always rejected, and if no <see cref="Authorize"/> callback is configured
-    /// every request is rejected. This matches the Modbus Security intent that authorization is
-    /// mandatory. When <see langword="false"/> (default), a missing <see cref="Authorize"/> callback
-    /// allows all authenticated clients.
+    /// When <see langword="true"/> (default), requests are denied unless explicitly allowed: a
+    /// client with no role (NULL role) is always rejected, and an <see cref="Authorize"/> callback
+    /// is required (the server refuses to start without one). This matches the Modbus Security
+    /// specification, where authorization is mandatory. When <see langword="false"/>, clients
+    /// without a role reach the <see cref="Authorize"/> callback, and a missing callback allows
+    /// every authenticated client to invoke every function code.
     /// </summary>
-    public bool DenyByDefault { get; set; } = false;
+    public bool DenyByDefault { get; set; } = true;
 }
 
 /// <summary>

@@ -103,6 +103,19 @@ public class ForeignClientTests : IClassFixture<PkiFixture>
         Assert.Equal("OK 0", server.Command("dump 5 1"));
     }
 
+    [SkippableFact]
+    public void TwoLevelPki_ForeignClientSendsItsChain()
+    {
+        E2EEnvironment.RequirePymodbus();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServerWithCertificate(_pki, port, "server-2", "--intermediate", _pki.Pem("intermediate"), "--authorize-roles");
+
+        var lines = Programs.RunPymodbusClient(_pki, port, "operator-2", "read:10:1", "write:5:1234");
+
+        Assert.Equal(new[] { "READY", "OK 4711", "OK" }, lines);
+    }
+
     // With TLS 1.3 the client finishes its handshake before the server has checked the client
     // certificate, so the rejection shows either at connect or at the first request.
     private static void AssertNotServed(string[] lines)

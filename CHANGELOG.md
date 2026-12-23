@@ -21,7 +21,21 @@
   overwrote the earlier one. Several requests in one TCP segment are answered one after another.
 - Server: a frame with a non-zero protocol identifier or an impossible length closes the connection.
 
+- Modbus/TCP Security: the built-in certificate validation (`TrustedRootCertificates`) now checks
+  the extended key usage. Before, a certificate issued for server authentication was accepted as a
+  client certificate and vice versa.
+- Modbus/TCP Security, client: the server name is validated by default (`ValidateServerName`).
+  Before, every certificate of the trusted CA was accepted as the server.
+- Modbus/TCP Security, server: a client certificate with a malformed role extension is refused.
+  Before, it was treated like a certificate without a role, and trailing bytes or invalid UTF-8
+  in the role were ignored.
+- Modbus/TCP Security: only TLS 1.2 and TLS 1.3 can be enabled, renegotiation is turned off, and a
+  certificate without its private key is reported when the connection is set up.
+
 ### Bug fixes
+- Modbus/TCP Security: intermediate certificates sent by the peer are used to build its chain, and
+  `IntermediateCertificates` sends the own chain (net8.0). Certificates issued by an intermediate CA
+  could not be used before.
 - Server: an exception thrown by the `RequestValidator`, the `Authorize` callback or an event
   handler is answered with `ServerDeviceFailure` and logged. Before, it closed the connection and,
   in synchronous mode, stopped the processing of all connections for good.
@@ -33,6 +47,15 @@
   an invalid value with the function code of FC 3.
 
 ### Breaking changes
+- Modbus/TCP Security, server: `DenyByDefault` is now `true` by default and `StartSecure` throws
+  without an `Authorize` callback. Set `DenyByDefault = false` to keep the old behaviour.
+- Modbus/TCP Security, server: `StartSecure` throws when client certificates are required but
+  neither `TrustedRootCertificates` nor a validation callback is set. Set `UseSystemTrustStore = true`
+  to validate against the operating system's store as before.
+- Modbus/TCP Security, client: `ValidateServerName` is now `true` by default. The server
+  certificate needs a subject alternative name that matches `TargetHost` or the IP address.
+- `ModbusRoleCertificate.GetRole` throws a `CryptographicException` for a malformed role extension
+  (use `TryGetRole` to test), and `CreateRoleExtension` rejects an empty role.
 - Server: requests that were accepted although they are malformed (see "Security fixes") are now rejected.
 - The constructors of `ModbusTcpClient` and `ModbusRtuClient` have been unified so that both accept an `ILogger`.
 

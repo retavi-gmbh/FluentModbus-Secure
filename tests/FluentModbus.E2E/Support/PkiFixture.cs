@@ -29,6 +29,32 @@ public sealed class PkiFixture : IDisposable
         Add("thrower", Root, CertificateSpec.Client("thrower-client", "thrower"));
         Add("rogue", OtherRoot, CertificateSpec.Client("rogue-client", "operator"));
         Add("rogue-server", OtherRoot, CertificateSpec.Server());
+
+        // certificates issued for the wrong purpose
+        Add("server-usage-as-client", Root, new CertificateSpec { CommonName = "a-server", ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth }, Role = "operator" });
+        Add("client-usage-as-server", Root, new CertificateSpec { CommonName = "localhost", ExtendedKeyUsages = new[] { CertificateSpec.ClientAuth }, DnsNames = new[] { "localhost" }, IpAddresses = new[] { System.Net.IPAddress.Loopback } });
+
+        // a server certificate for another host, and a client with a broken role extension
+        Add("other-host-server", Root, new CertificateSpec { CommonName = "plc-17.example", ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth }, DnsNames = new[] { "plc-17.example" } });
+        Add("bad-role", Root, new CertificateSpec { CommonName = "bad-role-client", ExtendedKeyUsages = new[] { CertificateSpec.ClientAuth }, RawRoleExtension = new byte[] { 0x0C, 0x02, 0x41, 0x42, 0xFF, 0xFF } });
+
+        // a two-level PKI
+        Intermediate = Track(TestPki.CreateIntermediateCa(Root));
+        Write("intermediate", Intermediate, withKey: false);
+
+        AddWithChain("operator-2", Intermediate, CertificateSpec.Client("operator-2-client", "operator"));
+        AddWithChain("server-2", Intermediate, CertificateSpec.Server());
+    }
+
+    public X509Certificate2 Intermediate { get; }
+
+    /// <summary>The certificate followed by its intermediate CA, as most programs expect a chain file.</summary>
+    public string ChainPem(string name) => PathOf(name + "-chain.pem");
+
+    private void AddWithChain(string name, X509Certificate2 issuer, CertificateSpec spec)
+    {
+        var certificate = Add(name, issuer, spec);
+        File.WriteAllText(PathOf(name + "-chain.pem"), TestPki.ToPem(certificate) + "\n" + TestPki.ToPem(issuer) + "\n");
     }
 
     public string Directory { get; }

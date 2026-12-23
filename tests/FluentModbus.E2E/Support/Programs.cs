@@ -13,8 +13,11 @@ internal static class Programs
 
     /// <summary>Starts our server in its own process and waits until it listens.</summary>
     public static ManagedProcess StartServer(PkiFixture pki, int port, params string[] arguments)
+        => StartServerWithCertificate(pki, port, "server", arguments);
+
+    public static ManagedProcess StartServerWithCertificate(PkiFixture pki, int port, string certificate, params string[] arguments)
     {
-        var all = new List<string> { "--pfx", pki.Pfx("server"), "--ca", pki.CaPem };
+        var all = new List<string> { "--pfx", pki.Pfx(certificate), "--ca", pki.CaPem };
         all.AddRange(arguments);
 
         var server = StartHost("server", port, all.ToArray());
@@ -52,8 +55,9 @@ internal static class Programs
 
         if (certificate is not null)
         {
+            // a chain file is used when the fixture wrote one
             all.Add("--cert");
-            all.Add(pki.Pem(certificate));
+            all.Add(File.Exists(pki.ChainPem(certificate)) ? pki.ChainPem(certificate) : pki.Pem(certificate));
             all.Add("--key");
             all.Add(pki.Key(certificate));
         }
@@ -107,6 +111,12 @@ internal static class Programs
             all.Add(pki.Pem(certificate));
             all.Add("-key");
             all.Add(pki.Key(certificate));
+
+            if (File.Exists(pki.ChainPem(certificate)))
+            {
+                all.Add("-cert_chain");
+                all.Add(pki.Pem("intermediate"));
+            }
         }
 
         all.AddRange(extraArguments);
