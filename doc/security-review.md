@@ -8,7 +8,7 @@ Methode: vollständiges Lesen des Server- und Client-Pfads, danach Nachweis-Test
 laufenden Server (roher TLS-Client, selbst ausgestellte Zertifikate). Die Spalte „Beleg" sagt, ob
 ein Befund im Test **beobachtet** oder nur aus dem Code **abgeleitet** wurde.
 
-Die Befunde S-01, S-02, S-08 und S-20 liegen im geerbten Upstream-Code und sind auch im
+Die Befunde S-01, S-02, S-08, S-20 und S-21 liegen im geerbten Upstream-Code und sind auch im
 veröffentlichten `FluentModbus` 5.3.2 enthalten (`v5` @ `5e44710`, gleiche Codezeilen).
 
 ## Befunde
@@ -35,6 +35,7 @@ veröffentlichten `FluentModbus` 5.3.2 enthalten (`v5` @ `5e44710`, gleiche Code
 | S-18 | mittel | Fremder Paket-Feed in `Directory.Build.props` | abgeleitet |
 | S-19 | Lücke | Autorisierung kennt keine Adresse, Validator keine Rolle | abgeleitet |
 | S-20 | niedrig | Fehlerhafte Antworten bei FC 15 und FC 5 | abgeleitet |
+| S-21 | mittel | Anfragen an eine andere Unit als 0 beenden die Verbindung | beobachtet |
 
 ### S-01 FC 16 und FC 23 umgehen den `RequestValidator`
 
@@ -176,6 +177,15 @@ unterscheidbar.
 - FC 15: Lehnt die Grenzprüfung ab, wird nach der Fehlerantwort zusätzlich die Erfolgsantwort in
   denselben Frame geschrieben.
 - FC 5: Die Fehlerantwort bei ungültigem Wert trägt den Function Code von FC 3.
+
+### S-21 Anfragen an eine andere Unit als 0 beenden die Verbindung
+
+Gefunden beim Aufbau der E2E-Tests. Im Standardbetrieb (nur Unit 0 angelegt) nimmt der TCP-Handler
+Frames für jede Unit an, die Verarbeitung sucht dann aber den Puffer der angefragten Unit und wirft
+`KeyNotFoundException`. Die Verbindung wird geschlossen.
+
+Beobachtet: `pymodbus` und `openssl s_client` mit Unit 1 erhalten keine Antwort. Fremde Clients
+verwenden bei Modbus TCP üblicherweise Unit 1 oder 255. Der Befund liegt im Upstream-Code.
 
 ## Was in Ordnung ist
 

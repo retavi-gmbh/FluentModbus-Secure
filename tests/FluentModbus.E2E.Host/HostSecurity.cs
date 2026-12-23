@@ -1,0 +1,54 @@
+using System.Security.Authentication;
+using FluentModbus;
+
+// Maps command line options of the host to the security options of the library. Kept in one place
+// because this is the part that changes when the library's options change.
+internal static class HostSecurity
+{
+    public static void ApplyServerOptions(ModbusTcpServerSecurityOptions securityOptions, HostOptions options)
+    {
+        if (options.Has("deny-by-default"))
+            securityOptions.DenyByDefault = true;
+
+        if (options.Has("no-client-certificate"))
+            securityOptions.RequireClientCertificate = false;
+
+        if (options.Has("enforce-ciphers"))
+            securityOptions.EnforceSpecCipherSuites = true;
+
+        if (options.Has("tls13-only"))
+            securityOptions.SslProtocols = SslProtocols.Tls13;
+
+        if (options.Has("tls12-only"))
+            securityOptions.SslProtocols = SslProtocols.Tls12;
+
+        // Example roles-to-rights mapping: "operator" may do everything, every other role may only
+        // read. A throwing callback can be requested to test the error handling.
+        if (options.Has("authorize-roles"))
+        {
+            securityOptions.Authorize = context =>
+            {
+                if (context.Role == "thrower")
+                    throw new InvalidOperationException("The authorization callback failed.");
+
+                if (context.Role == "operator")
+                    return true;
+
+                return context.FunctionCode is
+                    ModbusFunctionCode.ReadHoldingRegisters or
+                    ModbusFunctionCode.ReadInputRegisters or
+                    ModbusFunctionCode.ReadCoils or
+                    ModbusFunctionCode.ReadDiscreteInputs;
+            };
+        }
+    }
+
+    public static void ApplyClientOptions(ModbusTcpClientSecurityOptions securityOptions, HostOptions options)
+    {
+        if (options.Has("validate-server-name"))
+            securityOptions.ValidateServerName = true;
+
+        if (options.Has("tls12-only"))
+            securityOptions.SslProtocols = SslProtocols.Tls12;
+    }
+}

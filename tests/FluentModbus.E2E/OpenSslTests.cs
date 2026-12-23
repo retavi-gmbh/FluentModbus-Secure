@@ -1,0 +1,122 @@
+using Xunit;
+
+namespace FluentModbus.E2E;
+
+/// <summary>
+/// Our server process examined with the OpenSSL command line client: what is negotiated on the
+/// wire, and that the Modbus frame inside the tunnel is the unchanged MBAP frame.
+/// </summary>
+public class OpenSslTests : IClassFixture<PkiFixture>
+{
+    // FC 3, read one holding register at address 10, transaction 0x0102
+    private static readonly byte[] ReadRegister10 = { 0x01, 0x02, 0x00, 0x00, 0x00, 0x06, 0x00, 0x03, 0x00, 0x0A, 0x00, 0x01 };
+
+    private readonly PkiFixture _pki;
+
+    public OpenSslTests(PkiFixture pki) => _pki = pki;
+
+    [SkippableFact]
+    public void FrameInsideTls_IsPlainMbap()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", Array.Empty<string>(), ReadRegister10);
+
+        // same transaction and unit identifier, length 5, FC 3, 2 bytes, 4711 = 0x1267
+        Assert.Equal(new byte[] { 0x01, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x03, 0x02, 0x12, 0x67 }, result.Received);
+    }
+
+    [SkippableTheory]
+    [InlineData("-tls1_2", "TLSv1.2")]
+    [InlineData("-tls1_3", "TLSv1.3")]
+    public void Negotiates_Tls12AndTls13(string argument, string expectedProtocol)
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", new[] { argument }, ReadRegister10);
+
+        Assert.Contains("Protocol version: " + expectedProtocol, result.Diagnostics);
+        Assert.Equal(11, result.Received.Length);
+    }
+
+    [SkippableFact]
+    public void Tls12_UsesAeadCipherWithForwardSecrecy()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--enforce-ciphers");
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", new[] { "-tls1_2" }, ReadRegister10);
+
+        Assert.Matches("Ciphersuite: ECDHE-RSA-AES(128|256)-GCM-SHA(256|384)", result.Diagnostics);
+        Assert.Equal(11, result.Received.Length);
+    }
+
+    [SkippableFact]
+    public void MandatoryCipherSuite_IsAccepted()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--enforce-ciphers");
+
+        // the suite every Modbus/TCP Security device must support
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", new[] { "-tls1_2", "-cipher", "ECDHE-RSA-AES128-GCM-SHA256" }, ReadRegister10);
+
+        Assert.Contains("Ciphersuite: ECDHE-RSA-AES128-GCM-SHA256", result.Diagnostics);
+        Assert.Equal(11, result.Received.Length);
+    }
+
+    [SkippableFact]
+    public void CbcCipherSuite_IsRefusedWhenEnforcing()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--enforce-ciphers");
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", new[] { "-tls1_2", "-cipher", "ECDHE-RSA-AES128-SHA256:AES128-SHA256" }, ReadRegister10);
+
+        Assert.Empty(result.Received);
+        Assert.NotEqual(0, result.ExitCode);
+    }
+
+    [SkippableTheory]
+    [InlineData("-tls1_1")]
+    [InlineData("-tls1")]
+    public void OldTlsVersions_AreRefused(string argument)
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+
+        // lower OpenSSL's own security level so that the refusal comes from our server
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", new[] { argument, "-cipher", "DEFAULT@SECLEVEL=0" }, ReadRegister10);
+
+        Assert.Empty(result.Received);
+        Assert.NotEqual(0, result.ExitCode);
+    }
+
+    [SkippableTheory]
+    [InlineData("-tls1_2")]
+    [InlineData("-tls1_3")]
+    public void WithoutClientCertificate_NoResponse(string argument)
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+
+        var result = Programs.RunOpenSslClient(_pki, port, certificate: null, new[] { argument }, ReadRegister10);
+
+        Assert.Empty(result.Received);
+    }
+}

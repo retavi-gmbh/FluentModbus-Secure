@@ -17,7 +17,7 @@ Für jeden Schritt gilt:
 |---|---|---|---|
 | 0 | `docs/security-review` | Review und dieser Plan | – |
 | 1 | `test/e2e-harness` | E2E-Projekt mit fremden Gegenstellen | – |
-| 2 | `fix/protocol-hardening` | Frame- und Längenprüfung im Server | S-01, S-02, S-08, S-20 |
+| 2 | `fix/protocol-hardening` | Frame- und Längenprüfung im Server | S-01, S-02, S-08, S-20, S-21 |
 | 3 | `fix/certificate-validation` | Zertifikats- und Rollenprüfung, sichere Standardwerte | S-03, S-04, S-06, S-07, S-14, S-15, S-16 |
 | 4 | `fix/server-lifecycle` | Stop, Handshake-Grenzen, Sitzungsdauer | S-05, S-09, S-10, S-11, S-17 |
 | 5 | `feature/authorization-context` | Rolle im Validator, Adresse in der Autorisierung, Audit-Log | S-13, S-19 |
@@ -47,6 +47,7 @@ Jeder folgende Schritt ergänzt hier seine Fälle.
 - Teil-Frames an der richtigen Stelle im Puffer ablegen.
 - Exceptions aus `Authorize` und `RequestValidator` abfangen: Anfrage ablehnen, Fehler protokollieren.
 - FC 15 und FC 5 korrigieren.
+- Im Betrieb mit nur Unit 0 Anfragen an jede Unit bedienen.
 
 ### 3 Zertifikatsprüfung und Standardwerte
 

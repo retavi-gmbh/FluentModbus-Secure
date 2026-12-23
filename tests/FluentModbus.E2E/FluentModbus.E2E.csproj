@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TargetFramework>$(TargetFrameworkVersion)</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="Xunit.SkippableFact" Version="1.4.13" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\TestPki.cs" Link="Support\TestPki.cs" />
+    <None Include="scripts\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The library itself is referenced for the certificate role helper only; the server and
+         client under test run in the separate host process. -->
+    <ProjectReference Include="..\..\src\FluentModbus\FluentModbus.csproj" />
+    <ProjectReference Include="..\FluentModbus.E2E.Host\FluentModbus.E2E.Host.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>
