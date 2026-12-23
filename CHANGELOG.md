@@ -121,6 +121,11 @@
   older than the ones in use.
 - Modbus/TCP Security, server: a connection is also closed when a CA certificate of the client's
   chain expires, and `MaxSessionLifetime` is measured with a clock that cannot be set back.
+- `SpanExtensions`: `SetBigEndian`, `GetBigEndian` and their little-endian and mid-little-endian
+  counterparts checked the address but not the size of the value, so a value at one of the last
+  addresses of a buffer was written to or read from the memory behind it. They now throw an
+  `ArgumentOutOfRangeException`. The library itself does not call them with addresses from the
+  network; applications that do were affected.
 
 ### Changed behaviour
 - Modbus/TCP Security: self-signed or otherwise individually trusted certificates must be moved

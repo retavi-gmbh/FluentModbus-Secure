@@ -20,12 +20,7 @@ public static class SpanExtensions
         where T : unmanaged
     {
         // DCBA
-        if (!(0 <= address && address <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
-
-        var byteBuffer = MemoryMarshal
-            .AsBytes(buffer)
-            .Slice(address * 2);
+        var byteBuffer = GetBytes<T>(buffer, address);
 
         if (!BitConverter.IsLittleEndian)
             value = ModbusUtils.SwitchEndianness(value);
@@ -45,12 +40,7 @@ public static class SpanExtensions
         where T : unmanaged
     {
         // CDAB
-        if (!(0 <= address && address <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
-
-        var byteBuffer = MemoryMarshal
-            .AsBytes(buffer)
-            .Slice(address * 2);
+        var byteBuffer = GetBytes<T>(buffer, address);
 
         if (!BitConverter.IsLittleEndian)
             value = ModbusUtils.SwitchEndianness(value);
@@ -72,12 +62,7 @@ public static class SpanExtensions
         where T : unmanaged
     {
         // ABCD
-        if (!(0 <= address && address <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
-
-        var byteBuffer = MemoryMarshal
-            .AsBytes(buffer)
-            .Slice(address * 2);
+        var byteBuffer = GetBytes<T>(buffer, address);
 
         if (BitConverter.IsLittleEndian)
             value = ModbusUtils.SwitchEndianness(value);
@@ -95,12 +80,7 @@ public static class SpanExtensions
     public static T GetLittleEndian<T>(this Span<short> buffer, int address)
         where T : unmanaged
     {
-        if (!(0 <= address && address <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
-
-        var byteBuffer = MemoryMarshal
-            .AsBytes(buffer)
-            .Slice(address * 2);
+        var byteBuffer = GetBytes<T>(buffer, address);
 
         var value = Unsafe.ReadUnaligned<T>(ref byteBuffer.GetPinnableReference());
 
@@ -120,12 +100,7 @@ public static class SpanExtensions
     public static T GetMidLittleEndian<T>(this Span<short> buffer, int address)
         where T : unmanaged
     {
-        if (!(0 <= address && address <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
-
-        var byteBuffer = MemoryMarshal
-            .AsBytes(buffer)
-            .Slice(address * 2);
+        var byteBuffer = GetBytes<T>(buffer, address);
 
         var value = Unsafe.ReadUnaligned<T>(ref byteBuffer.GetPinnableReference());
         value = ModbusUtils.ConvertBetweenLittleEndianAndMidLittleEndian(value);
@@ -146,12 +121,7 @@ public static class SpanExtensions
     public static T GetBigEndian<T>(this Span<short> buffer, int address)
         where T : unmanaged
     {
-        if (!(0 <= address && address <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
-
-        var byteBuffer = MemoryMarshal
-            .AsBytes(buffer)
-            .Slice(address * 2);
+        var byteBuffer = GetBytes<T>(buffer, address);
 
         var value = Unsafe.ReadUnaligned<T>(ref byteBuffer.GetPinnableReference());
 
@@ -159,6 +129,25 @@ public static class SpanExtensions
             value = ModbusUtils.SwitchEndianness(value);
 
         return value;
+    }
+
+    // The registers from the address on, after checking that a value of the type fits. Without
+    // the check a value at one of the last addresses would be read from or written to the memory
+    // behind the buffer.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Span<byte> GetBytes<T>(Span<short> buffer, int address)
+        where T : unmanaged
+    {
+        if (!(0 <= address && address <= ushort.MaxValue))
+            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
+
+        var byteBuffer = MemoryMarshal.AsBytes(buffer);
+        var offset = address * 2;
+
+        if (offset > byteBuffer.Length - Unsafe.SizeOf<T>())
+            throw new ArgumentOutOfRangeException(nameof(address), $"A value of {Unsafe.SizeOf<T>()} bytes at register address {address} does not fit into the buffer of {buffer.Length} registers.");
+
+        return byteBuffer.Slice(offset);
     }
 
     /// <summary>
