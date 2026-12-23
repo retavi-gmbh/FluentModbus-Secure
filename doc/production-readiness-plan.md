@@ -88,6 +88,11 @@ Jeder folgende Schritt ergänzt hier seine Fälle.
 - CI führt Unit- und E2E-Tests aus; Actions auf Commit-Hashes festlegen.
 - Eigenes Versionsschema, das sich vom Upstream unterscheidet.
 
+Umgesetzt sind der Feed, die CI und die festgelegten Actions. Das Versionsschema ist offen: Es
+ist eine Entscheidung über die Veröffentlichung und wurde nicht geändert (`version.json` steht
+auf `5.2.0-preview`). Die Schritte 2 und 3 ändern Standardwerte und sind damit nicht
+abwärtskompatibel; das spricht für eine neue Hauptversion.
+
 ## Danach, außerhalb dieses Repos
 
 - Lasttests und ein unabhängiges Audit.

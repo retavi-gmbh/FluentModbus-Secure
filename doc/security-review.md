@@ -187,6 +187,29 @@ Frames für jede Unit an, die Verarbeitung sucht dann aber den Puffer der angefr
 Beobachtet: `pymodbus` und `openssl s_client` mit Unit 1 erhalten keine Antwort. Fremde Clients
 verwenden bei Modbus TCP üblicherweise Unit 1 oder 255. Der Befund liegt im Upstream-Code.
 
+## Stand der Behebung
+
+Jeder Befund ist auf einem eigenen Branch behoben; die Branches bauen aufeinander auf.
+
+| Branch | Befunde | Nachweis |
+|---|---|---|
+| `fix/protocol-hardening` | S-01, S-02, S-08, S-20, S-21 | `ProtocolHardeningTests`, `OpenSslTests`, `ForeignClientTests` |
+| `fix/certificate-validation` | S-03, S-04, S-06, S-07, S-14, S-15, S-16 | `SecureCertificateTests`, `HostToHostTests`, `ForeignServerTests` |
+| `fix/server-lifecycle` | S-05, S-09, S-10, S-11, S-17 | `SecureLifecycleTests`, `HostToHostTests` |
+| `feature/authorization-context` | S-13, S-19 | `SecureAuthorizationContextTests`, `ForeignClientTests` |
+| `feature/offline-revocation` | S-12 | `SecureRevocationTests`, `RevocationTests` (Listen von OpenSSL) |
+| `chore/build-hygiene` | S-18 | Wiederherstellung nur von nuget.org, CI mit E2E-Tests |
+
+Weiterhin offen:
+
+- S-11 teilweise: Eine neue Sperrliste gilt für neue Verbindungen. Bestehende Verbindungen enden
+  erst mit `MaxSessionLifetime` oder dem Ablauf des Zertifikats.
+- S-19 teilweise: `Authorize` entscheidet weiter nur je Function Code; Rechte je Register laufen
+  über den `RequestValidator`, der jetzt Rolle und Zertifikat kennt.
+- Die Sperrprüfung kennt keine Delta-, partitionierten oder indirekten Sperrlisten und kein OCSP;
+  ECDSA-signierte Listen sind implementiert, aber nicht getestet.
+- Alles unter „Nicht geprüft" außer dem letzten Punkt.
+
 ## Was in Ordnung ist
 
 - Abgelaufene Client-Zertifikate werden abgelehnt (beobachtet).
@@ -202,4 +225,5 @@ verwenden bei Modbus TCP üblicherweise Unit 1 oder 255. Der Befund liegt im Ups
 - Verhalten auf Windows (Schannel) und auf `netstandard2.1`-Laufzeiten.
 - TLS-Sitzungswiederaufnahme zusammen mit Client-Zertifikaten.
 - Verhalten unter Last.
-- Zusammenspiel mit fremden mbaps-Implementierungen (folgt mit den E2E-Tests).
+- Zusammenspiel mit fremden mbaps-Implementierungen: inzwischen durch die E2E-Tests gegen
+  `pymodbus` und `openssl` abgedeckt, nicht aber gegen ein echtes mbaps-Gerät.

@@ -11,7 +11,7 @@ programs that are not this library:
 
 ## Requirements
 
-- `python3` with `pymodbus` 3.13 or later (`pip install pymodbus`)
+- `python3` with `pymodbus` 3.13 or later (`pip install --require-hashes -r tests/FluentModbus.E2E/requirements.txt` installs the version the CI uses)
 - `openssl` 3
 
 A test whose counterpart is missing is reported as skipped. Set `FLUENTMODBUS_E2E_REQUIRE_TOOLS=1`

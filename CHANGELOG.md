@@ -25,6 +25,12 @@
 - Modbus/TCP Security: when the built-in validation rejects a certificate, the reason is part of
   the exception (client) and of the log entry (server).
 
+### Build
+- Packages are restored from nuget.org only (`nuget.config` with source mapping); the additional
+  MyGet feed is gone.
+- CI runs the unit and the end-to-end tests in a job separate from the one that builds the
+  package, GitHub Actions are pinned to commits, and jobs only get read access by default.
+
 ### Security fixes
 - Server: FC 16 and FC 23 took the amount of data to write from the byte count field while the
   request validator and the bounds check looked at the quantity field. A request with a small
