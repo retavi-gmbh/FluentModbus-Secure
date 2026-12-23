@@ -280,6 +280,54 @@ public class SecureModbusTests : IClassFixture<XUnitFixture>
         Assert.Equal((short)1234, client.ReadHoldingRegisters<short>(0, 3, 1)[0]);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ThrowingAuthorize_DeniesTheRequestAndKeepsServing(bool isAsynchronous)
+    {
+        // Arrange
+        using var rootCa = TestCertificates.CreateRootCa();
+        using var serverCertificate = TestCertificates.IssueServerCertificate(rootCa);
+        using var clientCertificate = TestCertificates.IssueClientCertificate(rootCa, "test-client", role: "operator");
+
+        var endpoint = EndpointSource.GetNext();
+        var shouldThrow = true;
+
+        using var server = new ModbusTcpServer(isAsynchronous);
+
+        server.StartSecure(endpoint, CreateServerOptions(rootCa, serverCertificate, authorize: _ =>
+            shouldThrow ? throw new InvalidOperationException("The authorization failed.") : true));
+
+        using var cts = new CancellationTokenSource();
+
+        if (!isAsynchronous)
+        {
+            _ = Task.Run(async () =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    server.Update();
+                    await Task.Delay(10);
+                }
+            });
+        }
+
+        using var client = new ModbusTcpClient();
+        client.Connect(endpoint, CreateClientOptions(rootCa, clientCertificate), ModbusEndianness.LittleEndian);
+
+        // Act / Assert - a failing callback never grants access ...
+        var exception = Assert.Throws<ModbusException>(() => client.WriteSingleRegister(0, 0, (short)1234));
+        Assert.Equal(ModbusExceptionCode.ServerDeviceFailure, exception.ExceptionCode);
+        Assert.Equal(0, server.GetHoldingRegisters(0)[0]);
+
+        // ... and the server keeps working afterwards
+        shouldThrow = false;
+        client.WriteSingleRegister(0, 0, (short)1234);
+        Assert.Equal((short)1234, client.ReadHoldingRegisters<short>(0, 0, 1)[0]);
+
+        cts.Cancel();
+    }
+
     // Example roles-to-rights algorithm: the "operator" role may do anything; every other role is
     // restricted to read-only function codes.
     private static bool IsAuthorized(ModbusAuthorizationContext context)

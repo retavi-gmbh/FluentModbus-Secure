@@ -457,6 +457,11 @@ public abstract class ModbusServer : IDisposable
         return buffer;
     }
 
+    internal void LogRequestFailure(Exception exception, string connectionName, byte rawFunctionCode)
+    {
+        Logger.LogError(exception, "Processing function code {FunctionCode} of connection {ConnectionName} failed", rawFunctionCode, connectionName);
+    }
+
     internal void OnRegistersChanged(byte unitIdentifier, int[] registers)
     {
         RegistersChanged?.Invoke(this, new RegistersChangedEventArgs() 

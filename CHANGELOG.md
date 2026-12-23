@@ -9,7 +9,31 @@
   (`ValidateServerName`), opt-in deny-by-default authorization (`DenyByDefault`), and opt-in
   spec cipher-suite enforcement (`EnforceSpecCipherSuites`, net8.0/non-Windows).
 
+### Security fixes
+- Server: FC 16 and FC 23 took the amount of data to write from the byte count field while the
+  request validator and the bounds check looked at the quantity field. A request with a small
+  quantity and a large byte count wrote registers the validator never saw. The two fields must
+  now agree, otherwise the request is answered with `IllegalDataValue`.
+- Server: a request shorter than its function code requires was processed with leftovers of
+  earlier frames from the connection's buffer (for example a header-only frame repeated the
+  previous write). The length of every request is now checked before it is processed.
+- Server: a TCP frame that arrives in several parts is reassembled; before, a later part
+  overwrote the earlier one. Several requests in one TCP segment are answered one after another.
+- Server: a frame with a non-zero protocol identifier or an impossible length closes the connection.
+
+### Bug fixes
+- Server: an exception thrown by the `RequestValidator`, the `Authorize` callback or an event
+  handler is answered with `ServerDeviceFailure` and logged. Before, it closed the connection and,
+  in synchronous mode, stopped the processing of all connections for good.
+- Server (synchronous mode): a client that disappears before its response is sent no longer stops
+  the server, and a frame addressed to another unit no longer blocks the connection.
+- Server: without explicitly added units, requests for every unit identifier are served. Before,
+  only unit 0 worked and any other unit identifier closed the connection.
+- Server: FC 15 sent two responses in one frame when the request was rejected, and FC 5 answered
+  an invalid value with the function code of FC 3.
+
 ### Breaking changes
+- Server: requests that were accepted although they are malformed (see "Security fixes") are now rejected.
 - The constructors of `ModbusTcpClient` and `ModbusRtuClient` have been unified so that both accept an `ILogger`.
 
 ## v5.2.0 - 2024-04-23

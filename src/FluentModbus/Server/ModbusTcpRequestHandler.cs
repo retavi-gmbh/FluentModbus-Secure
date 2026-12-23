@@ -16,6 +16,19 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     // authorization override which is compiled for netstandard2.1 and net8.0.
     private readonly object? _session;
 
+    // 7 byte MBAP header + 253 byte PDU
+    private const int MaxFrameLength = 260;
+    private const int MbapHeaderLength = 7;
+
+    // A request with a one-byte byte count can announce slightly more than a valid frame holds
+    // (FC 23: 9 bytes + 255 data bytes). Such a frame is still received completely, so that it
+    // can be answered with an exception instead of closing the connection.
+    private const int ReceiveCapacity = MbapHeaderLength + 1 + 9 + 255;
+
+    // Beginning of the next request, if it arrived together with the current one.
+    private byte[]? _pending;
+    private int _pendingLength;
+
     private ushort _transactionIdentifier;
     private ushort _protocolIdentifier;
     private ushort _bytesFollowing;
@@ -32,7 +45,7 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     }
 
     public ModbusTcpRequestHandler(TcpClient tcpClient, Stream networkStream, ModbusTcpServer tcpServer, ILogger logger, object? session)
-        : base(tcpServer, 260)
+        : base(tcpServer, ReceiveCapacity)
     {
         _logger = logger;
         _tcpClient = tcpClient;
@@ -52,6 +65,10 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     public override string DisplayName { get; }
 
     protected override bool IsResponseRequired => true;
+
+    protected override int RequestEnd => Length;
+
+    protected override bool IsRequestOversized => Length > MaxFrameLength;
 
     #endregion
 
@@ -158,74 +175,83 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         // token has been cancelled and removes the client from the list of connectected
         // clients.
 
-        int partialLength;
-        bool isParsed;
-
-        isParsed = false;
-
-        Length = 0;
-        _bytesFollowing = 0;
-
         while (true)
         {
-            // Note: NetworkStream.DataAvailable cannot be used here because the stream may be an
-            // SslStream (Modbus/TCP Security), which does not expose that property. Always reading
-            // asynchronously works transparently for both the secure and the non-secure case.
-            // Actually, CancellationToken is ignored - therefore: CancellationToken.Register(() => ...);
-            partialLength = await _networkStream.ReadAsync(FrameBuffer.Buffer, 0, FrameBuffer.Buffer.Length, CancellationToken);
+            Length = 0;
+            _bytesFollowing = 0;
 
-            if (partialLength > 0)
+            var received = 0;
+            var frameLength = 0;
+            var isParsed = false;
+
+            // bytes of the next request that arrived together with the previous one
+            if (_pendingLength > 0)
             {
-                Length += partialLength;
+                Buffer.BlockCopy(_pending!, 0, FrameBuffer.Buffer, 0, _pendingLength);
+                received = _pendingLength;
+                _pendingLength = 0;
+            }
 
-                if (Length >= 7)
+            while (true)
+            {
+                if (!isParsed && received >= MbapHeaderLength)
                 {
-                    if (!isParsed) // read MBAP header only once
-                    {
-                        FrameBuffer.Reader.BaseStream.Seek(0, SeekOrigin.Begin);
+                    FrameBuffer.Reader.BaseStream.Seek(0, SeekOrigin.Begin);
 
-                        // read MBAP header
-                        _transactionIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();   // 00-01  Transaction Identifier
-                        _protocolIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();      // 02-03  Protocol Identifier               
-                        _bytesFollowing = FrameBuffer.Reader.ReadUInt16Reverse();          // 04-05  Length
-                        UnitIdentifier = FrameBuffer.Reader.ReadByte();                    // 06     Unit Identifier
+                    // read MBAP header
+                    _transactionIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();   // 00-01  Transaction Identifier
+                    _protocolIdentifier = FrameBuffer.Reader.ReadUInt16Reverse();      // 02-03  Protocol Identifier
+                    _bytesFollowing = FrameBuffer.Reader.ReadUInt16Reverse();          // 04-05  Length
+                    UnitIdentifier = FrameBuffer.Reader.ReadByte();                    // 06     Unit Identifier
 
-                        if (_protocolIdentifier != 0)
-                        {
-                            Length = 0;
-                            break;
-                        }
+                    // A stream that does not carry Modbus frames cannot be resynchronized, so
+                    // the connection is closed (the exception is handled in ReceiveRequestAsync).
+                    if (_protocolIdentifier != 0)
+                        throw new InvalidDataException("The protocol identifier of the received frame is not zero.");
 
-                        isParsed = true;
-                    }
+                    // the length counts the unit identifier, the function code and the data
+                    if (_bytesFollowing < 2 || _bytesFollowing > ReceiveCapacity - 6)
+                        throw new InvalidDataException("The length field of the received frame is out of range.");
 
-                    // full frame received
-                    if (Length - 6 >= _bytesFollowing)
-                    {
-                        LastRequest.Restart();
-                        break;
-                    }
+                    frameLength = 6 + _bytesFollowing;
+                    isParsed = true;
                 }
-            }
-            else
-            {
-                Length = 0;
-                break;
-            }
-        }
 
-        // Make sure that the incoming frame is actually addressed to this server.
-        // If we have only one UnitIdentifier, and it is zero, then we accept all 
-        // incoming messages
-        if (ModbusServer.IsSingleZeroUnitMode || ModbusServer.UnitIdentifiers.Contains(UnitIdentifier))
-        {
+                // full frame received
+                if (isParsed && received >= frameLength)
+                    break;
+
+                // Read behind the bytes that are already there: a frame may arrive in several
+                // parts. Actually, CancellationToken is ignored - therefore:
+                // CancellationToken.Register(() => ...);
+                var partialLength = await _networkStream.ReadAsync(FrameBuffer.Buffer, received, ReceiveCapacity - received, CancellationToken);
+
+                if (partialLength == 0)
+                    throw new EndOfStreamException("The connection was closed by the remote party.");
+
+                received += partialLength;
+            }
+
+            // The response is written into the same buffer, so the beginning of a following
+            // request is set aside until this one has been answered.
+            if (received > frameLength)
+            {
+                _pending ??= new byte[ReceiveCapacity];
+                _pendingLength = received - frameLength;
+                Buffer.BlockCopy(FrameBuffer.Buffer, frameLength, _pending, 0, _pendingLength);
+            }
+
+            Length = frameLength;
+            FrameBuffer.Reader.BaseStream.Seek(MbapHeaderLength, SeekOrigin.Begin);
             LastRequest.Restart();
-            return true;
-        }
-        
-        else
-        {
-            return false;
+
+            // Make sure that the incoming frame is actually addressed to this server.
+            // If we have only one UnitIdentifier, and it is zero, then we accept all 
+            // incoming messages
+            if (ModbusServer.IsSingleZeroUnitMode || ModbusServer.UnitIdentifiers.Contains(UnitIdentifier))
+                return true;
+
+            // a frame for another unit is ignored; wait for the next one
         }
     }
 

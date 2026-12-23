@@ -9,7 +9,7 @@ namespace FluentModbus.E2E;
 public class OpenSslTests : IClassFixture<PkiFixture>
 {
     // FC 3, read one holding register at address 10, transaction 0x0102
-    private static readonly byte[] ReadRegister10 = { 0x01, 0x02, 0x00, 0x00, 0x00, 0x06, 0x00, 0x03, 0x00, 0x0A, 0x00, 0x01 };
+    private static readonly byte[] ReadRegister10 = { 0x01, 0x02, 0x00, 0x00, 0x00, 0x06, 0x01, 0x03, 0x00, 0x0A, 0x00, 0x01 };
 
     private readonly PkiFixture _pki;
 
@@ -26,7 +26,50 @@ public class OpenSslTests : IClassFixture<PkiFixture>
         var result = Programs.RunOpenSslClient(_pki, port, "operator", Array.Empty<string>(), ReadRegister10);
 
         // same transaction and unit identifier, length 5, FC 3, 2 bytes, 4711 = 0x1267
-        Assert.Equal(new byte[] { 0x01, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x03, 0x02, 0x12, 0x67 }, result.Received);
+        Assert.Equal(new byte[] { 0x01, 0x02, 0x00, 0x00, 0x00, 0x05, 0x01, 0x03, 0x02, 0x12, 0x67 }, result.Received);
+    }
+
+    [SkippableFact]
+    public void Fc16_ByteCountBeyondQuantity_DoesNotBypassWriteProtection()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+
+        // the application allows writes to register 0 only
+        using var server = Programs.StartServer(_pki, port, "--validator-write-limit", "1");
+
+        // FC 16: address 0, quantity 1, but 20 data bytes
+        var request = new byte[] { 0x00, 0x07, 0x00, 0x00, 0x00, 27, 0x01, 0x10, 0x00, 0x00, 0x00, 0x01, 20 }
+            .Concat(Enumerable.Repeat((byte)0xAB, 20))
+            .ToArray();
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", Array.Empty<string>(), request);
+
+        // exception response: FC 0x90, Illegal Data Value
+        Assert.Equal(new byte[] { 0x00, 0x07, 0x00, 0x00, 0x00, 0x03, 0x01, 0x90, 0x03 }, result.Received);
+        Assert.Equal("OK 0,0,0,0,0,0,0,0,0,0", server.Command("dump 0 10"));
+    }
+
+    [SkippableFact]
+    public void HeaderOnlyFrame_DoesNotReplayThePreviousWrite()
+    {
+        E2EEnvironment.RequireOpenSsl();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+
+        // a valid FC 6 (register 5 = 0x1234), directly followed by a header without PDU
+        var request = new byte[]
+        {
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x06, 0x00, 0x05, 0x12, 0x34,
+            0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x01
+        };
+
+        var result = Programs.RunOpenSslClient(_pki, port, "operator", Array.Empty<string>(), request);
+
+        // only the first request is answered, then the server closes the connection
+        Assert.Equal(new byte[] { 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x01, 0x06, 0x00, 0x05, 0x12, 0x34 }, result.Received);
     }
 
     [SkippableTheory]

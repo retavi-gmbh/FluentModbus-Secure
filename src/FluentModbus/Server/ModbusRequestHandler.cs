@@ -48,6 +48,19 @@ internal abstract class ModbusRequestHandler : IDisposable
 
     protected abstract bool IsResponseRequired { get; }
 
+    /// <summary>
+    /// The buffer index behind the last byte of the request PDU. Processing a request must not
+    /// read at or beyond this index: the buffer is reused and holds leftovers of earlier frames.
+    /// </summary>
+    protected abstract int RequestEnd { get; }
+
+    /// <summary>Whether the request frame is longer than the protocol allows.</summary>
+    protected virtual bool IsRequestOversized => false;
+
+    // Without explicitly added units the server is in "single zero unit" mode: it serves requests
+    // for every unit identifier from the one set of buffers that is stored under unit 0.
+    private byte BufferUnitIdentifier => ModbusServer.IsSingleZeroUnitMode ? (byte)0 : UnitIdentifier;
+
     #endregion
 
     #region Methods
@@ -72,11 +85,36 @@ internal abstract class ModbusRequestHandler : IDisposable
 
         FrameBuffer.Writer.Seek(0, SeekOrigin.Begin);
 
-        if (!IsRequestAuthorized(rawFunctionCode))
+        bool isAuthorized;
+        var authorizationFailed = false;
+
+        try
+        {
+            isAuthorized = IsRequestAuthorized(rawFunctionCode);
+        }
+        catch (Exception ex)
+        {
+            // A failing authorization callback must neither grant access nor stop the server.
+            ModbusServer.LogRequestFailure(ex, DisplayName, rawFunctionCode);
+            isAuthorized = false;
+            authorizationFailed = true;
+        }
+
+        if (authorizationFailed)
+        {
+            processingMethod = () => WriteExceptionResponse(rawFunctionCode, ModbusExceptionCode.ServerDeviceFailure);
+        }
+        else if (!isAuthorized)
         {
             // Modbus/TCP Security: the client's certificate role is not permitted to invoke this
             // function code. The spec mandates returning exception code 0x01 (Illegal Function).
             processingMethod = () => WriteExceptionResponse(rawFunctionCode, ModbusExceptionCode.IllegalFunction);
+        }
+        else if (IsRequestOversized || !IsRequestLengthValid(rawFunctionCode))
+        {
+            // The request is shorter or longer than its function code requires. Processing it
+            // would read leftovers of earlier frames from the buffer.
+            processingMethod = () => WriteExceptionResponse(rawFunctionCode, ModbusExceptionCode.IllegalDataValue);
         }
         else if (Enum.IsDefined(typeof(ModbusFunctionCode), rawFunctionCode))
         {
@@ -114,6 +152,8 @@ internal abstract class ModbusRequestHandler : IDisposable
             processingMethod = () => WriteExceptionResponse(rawFunctionCode, ModbusExceptionCode.IllegalFunction);
         }
 
+        processingMethod = GuardProcessing(processingMethod, rawFunctionCode);
+
         // if incoming frames shall be processed asynchronously, access to memory must be orchestrated
         if (ModbusServer.IsAsynchronous)
         {
@@ -138,6 +178,83 @@ internal abstract class ModbusRequestHandler : IDisposable
     /// connections override this to enforce certificate-role-based authorization.
     /// </summary>
     protected virtual bool IsRequestAuthorized(byte rawFunctionCode) => true;
+
+    /// <summary>
+    /// Checks that the request PDU has exactly the length its function code requires. The
+    /// position of the reader is unchanged afterwards.
+    /// </summary>
+    private bool IsRequestLengthValid(byte rawFunctionCode)
+    {
+        // number of bytes behind the function code
+        var position = (int)FrameBuffer.Reader.BaseStream.Position;
+        var available = RequestEnd - position;
+
+        if (available < 0)
+            return false;
+
+        int required;
+
+        switch ((ModbusFunctionCode)rawFunctionCode)
+        {
+            case ModbusFunctionCode.ReadCoils:
+            case ModbusFunctionCode.ReadDiscreteInputs:
+            case ModbusFunctionCode.ReadHoldingRegisters:
+            case ModbusFunctionCode.ReadInputRegisters:
+            case ModbusFunctionCode.WriteSingleCoil:
+            case ModbusFunctionCode.WriteSingleRegister:
+                required = 4;
+                break;
+
+            // address (2), quantity (2), byte count (1), data
+            case ModbusFunctionCode.WriteMultipleCoils:
+            case ModbusFunctionCode.WriteMultipleRegisters:
+                if (available < 5)
+                    return false;
+
+                required = 5 + FrameBuffer.Buffer[position + 4];
+                break;
+
+            // read address (2), read quantity (2), write address (2), write quantity (2), byte count (1), data
+            case ModbusFunctionCode.ReadWriteMultipleRegisters:
+                if (available < 9)
+                    return false;
+
+                required = 9 + FrameBuffer.Buffer[position + 8];
+                break;
+
+            // unsupported function codes are answered with "illegal function" later
+            default:
+                return true;
+        }
+
+        return available == required;
+    }
+
+    /// <summary>
+    /// Wraps the processing of a request so that an exception (for example from the request
+    /// validator or from an event handler of the application) is answered with "server device
+    /// failure" instead of ending the connection or, in synchronous mode, the whole server.
+    /// </summary>
+    private Action GuardProcessing(Action processingMethod, byte rawFunctionCode)
+    {
+        return () =>
+        {
+            var responseStart = FrameBuffer.Writer.BaseStream.Position;
+
+            try
+            {
+                processingMethod();
+            }
+            catch (Exception ex)
+            {
+                ModbusServer.LogRequestFailure(ex, DisplayName, rawFunctionCode);
+
+                // discard a partially written response
+                FrameBuffer.Writer.Seek((int)responseStart, SeekOrigin.Begin);
+                WriteExceptionResponse(rawFunctionCode, ModbusExceptionCode.ServerDeviceFailure);
+            }
+        };
+    }
 
     protected void Start()
     {
@@ -230,7 +347,7 @@ internal abstract class ModbusRequestHandler : IDisposable
             }
         }
 
-        ModbusServer.OnRegistersChanged(UnitIdentifier, changedRegisters[..length].ToArray());
+        ModbusServer.OnRegistersChanged(BufferUnitIdentifier, changedRegisters[..length].ToArray());
     }
 
     // class 0
@@ -243,7 +360,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             FrameBuffer.Writer.Write((byte)ModbusFunctionCode.ReadHoldingRegisters);
             FrameBuffer.Writer.Write((byte)(quantityOfRegisters * 2));
-            FrameBuffer.Writer.Write(ModbusServer.GetHoldingRegisterBuffer(UnitIdentifier).Slice(startingAddress * 2, quantityOfRegisters * 2).ToArray());
+            FrameBuffer.Writer.Write(ModbusServer.GetHoldingRegisterBuffer(BufferUnitIdentifier).Slice(startingAddress * 2, quantityOfRegisters * 2).ToArray());
         }
     }
 
@@ -253,12 +370,21 @@ internal abstract class ModbusRequestHandler : IDisposable
         var quantityOfRegisters = FrameBuffer.Reader.ReadUInt16Reverse();
         var byteCount = FrameBuffer.Reader.ReadByte();
 
+        // The validator and the bounds check below look at the quantity, the data is taken from
+        // the byte count. Both come from the client and must agree, otherwise more registers
+        // would be written than were checked.
+        if (byteCount != quantityOfRegisters * 2)
+        {
+            WriteExceptionResponse(ModbusFunctionCode.WriteMultipleRegisters, ModbusExceptionCode.IllegalDataValue);
+            return;
+        }
+
         if (CheckRegisterBounds(ModbusFunctionCode.WriteMultipleRegisters, startingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityOfRegisters, 0x7B))
         {
-            var holdingRegisters = ModbusServer.GetHoldingRegisters(UnitIdentifier);
+            var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
 
             var oldValues = ModbusServer.EnableRaisingEvents
-                ? holdingRegisters[startingAddress..].ToArray()
+                ? holdingRegisters.Slice(startingAddress, quantityOfRegisters).ToArray()
                 : Array.Empty<short>();
 
             var newValues = MemoryMarshal.Cast<byte, short>(FrameBuffer.Reader.ReadBytes(byteCount).AsSpan());
@@ -293,7 +419,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             var byteCount = (byte)Math.Ceiling((double)quantityOfCoils / 8);
 
-            var coilBuffer = ModbusServer.GetCoilBuffer(UnitIdentifier);
+            var coilBuffer = ModbusServer.GetCoilBuffer(BufferUnitIdentifier);
             var targetBuffer = new byte[byteCount];
 
             for (int i = 0; i < quantityOfCoils; i++)
@@ -325,7 +451,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             var byteCount = (byte)Math.Ceiling((double)quantityOfInputs / 8);
 
-            var discreteInputBuffer = ModbusServer.GetDiscreteInputBuffer(UnitIdentifier);
+            var discreteInputBuffer = ModbusServer.GetDiscreteInputBuffer(BufferUnitIdentifier);
             var targetBuffer = new byte[byteCount];
 
             for (int i = 0; i < quantityOfInputs; i++)
@@ -357,7 +483,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             FrameBuffer.Writer.Write((byte)ModbusFunctionCode.ReadInputRegisters);
             FrameBuffer.Writer.Write((byte)(quantityOfRegisters * 2));
-            FrameBuffer.Writer.Write(ModbusServer.GetInputRegisterBuffer(UnitIdentifier).Slice(startingAddress * 2, quantityOfRegisters * 2).ToArray());
+            FrameBuffer.Writer.Write(ModbusServer.GetInputRegisterBuffer(BufferUnitIdentifier).Slice(startingAddress * 2, quantityOfRegisters * 2).ToArray());
         }
     }
 
@@ -403,7 +529,12 @@ internal abstract class ModbusRequestHandler : IDisposable
             }
 
             if (ModbusServer.EnableRaisingEvents)
-                ModbusServer.OnCoilsChanged(UnitIdentifier, changedOutputs[..changedOutputsLength].ToArray());
+                ModbusServer.OnCoilsChanged(BufferUnitIdentifier, changedOutputs[..changedOutputsLength].ToArray());
+        }
+        else
+        {
+            // the exception response has already been written
+            return;
         }
 
         FrameBuffer.Writer.Write((byte)ModbusFunctionCode.WriteMultipleCoils);
@@ -425,7 +556,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var bufferByteIndex = outputAddress / 8;
         var bufferBitIndex = outputAddress % 8;
 
-        var coils = ModbusServer.GetCoils(UnitIdentifier);
+        var coils = ModbusServer.GetCoils(BufferUnitIdentifier);
         var oldValue = coils[bufferByteIndex];
         var newValue = oldValue;
 
@@ -449,14 +580,14 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             if (outputValue != 0x0000 && outputValue != 0x00FF)
             {
-                WriteExceptionResponse(ModbusFunctionCode.ReadHoldingRegisters, ModbusExceptionCode.IllegalDataValue);
+                WriteExceptionResponse(ModbusFunctionCode.WriteSingleCoil, ModbusExceptionCode.IllegalDataValue);
             }
             else
             {
                 var hasChanged = WriteCoil(outputValue == 0x00FF, outputAddress);
 
                 if (ModbusServer.EnableRaisingEvents && (hasChanged || ModbusServer.AlwaysRaiseChangedEvent))
-                    ModbusServer.OnCoilsChanged(UnitIdentifier, [outputAddress]);
+                    ModbusServer.OnCoilsChanged(BufferUnitIdentifier, [outputAddress]);
 
                 FrameBuffer.Writer.Write((byte)ModbusFunctionCode.WriteSingleCoil);
 
@@ -477,13 +608,13 @@ internal abstract class ModbusRequestHandler : IDisposable
 
         if (CheckRegisterBounds(ModbusFunctionCode.WriteSingleRegister, registerAddress, ModbusServer.MaxHoldingRegisterAddress, 1, 1))
         {
-            var holdingRegisters = ModbusServer.GetHoldingRegisters(UnitIdentifier);
+            var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
             var oldValue = holdingRegisters[registerAddress];
             var newValue = registerValue;
             holdingRegisters[registerAddress] = newValue;
 
             if (ModbusServer.EnableRaisingEvents && (newValue != oldValue || ModbusServer.AlwaysRaiseChangedEvent))
-                ModbusServer.OnRegistersChanged(UnitIdentifier, [registerAddress]);
+                ModbusServer.OnRegistersChanged(BufferUnitIdentifier, [registerAddress]);
 
             FrameBuffer.Writer.Write((byte)ModbusFunctionCode.WriteSingleRegister);
 
@@ -505,17 +636,24 @@ internal abstract class ModbusRequestHandler : IDisposable
         var quantityToWrite = FrameBuffer.Reader.ReadUInt16Reverse();
         var writeByteCount = FrameBuffer.Reader.ReadByte();
 
+        // see ProcessWriteMultipleRegisters
+        if (writeByteCount != quantityToWrite * 2)
+        {
+            WriteExceptionResponse(ModbusFunctionCode.ReadWriteMultipleRegisters, ModbusExceptionCode.IllegalDataValue);
+            return;
+        }
+
         if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, readStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToRead, 0x7D))
         {
             if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, writeStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToWrite, 0x7B))
             {
-                var holdingRegisters = ModbusServer.GetHoldingRegisters(UnitIdentifier);
+                var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
 
                 // write data (write is performed before read according to spec)
                 var writeData = MemoryMarshal.Cast<byte, short>(FrameBuffer.Reader.ReadBytes(writeByteCount).AsSpan());
 
                 var oldValues = ModbusServer.EnableRaisingEvents
-                    ? holdingRegisters[writeStartingAddress..].ToArray()
+                    ? holdingRegisters.Slice(writeStartingAddress, quantityToWrite).ToArray()
                     : Array.Empty<short>();
 
                 var newValues = writeData;

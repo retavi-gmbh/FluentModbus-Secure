@@ -31,6 +31,9 @@ internal class ModbusRtuRequestHandler : ModbusRequestHandler, IDisposable
 
     protected override bool IsResponseRequired => ModbusServer.UnitIdentifiers.Contains(UnitIdentifier);
 
+    // the frame ends with a two-byte CRC
+    protected override int RequestEnd => Length - 2;
+
     #endregion
 
     #region Methods

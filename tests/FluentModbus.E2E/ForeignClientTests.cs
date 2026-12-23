@@ -27,6 +27,39 @@ public class ForeignClientTests : IClassFixture<PkiFixture>
         Assert.Equal("OK 7,8", server.Command("dump 30 2"));
     }
 
+    [SkippableTheory]
+    [InlineData(0)]
+    [InlineData(1)]     // the default of most Modbus TCP clients
+    [InlineData(255)]   // what the specification recommends for a device addressed by IP
+    public void EveryUnitIdentifier_IsServed(int unit)
+    {
+        E2EEnvironment.RequirePymodbus();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port);
+
+        var lines = Programs.RunPymodbusClient(_pki, port, "operator", unit, new[] { "read:10:1", "write:5:1234", "read:5:1" });
+
+        Assert.Equal(new[] { "READY", "OK 4711", "OK", "OK 1234" }, lines);
+    }
+
+    [SkippableFact]
+    public void WriteProtection_HoldsForAllWriteFunctions()
+    {
+        E2EEnvironment.RequirePymodbus();
+
+        var port = E2EEnvironment.GetFreePort();
+
+        // the application allows writes below register 4 only
+        using var server = Programs.StartServer(_pki, port, "--validator-write-limit", "4");
+
+        var lines = Programs.RunPymodbusClient(_pki, port, "operator",
+            "write:3:11", "write:4:12", "writemulti:2:21,22", "writemulti:3:31,32", "readwrite:0:1:3:41,42", "read:0:6");
+
+        // 2 = Illegal Data Address, as returned by the application's validator
+        Assert.Equal(new[] { "READY", "OK", "MODBUS-ERR 2", "OK", "MODBUS-ERR 2", "MODBUS-ERR 2", "OK 0,0,21,22,0,0" }, lines);
+    }
+
     [SkippableFact]
     public void Reader_MayReadButNotWrite()
     {

@@ -44,8 +44,11 @@ internal static class Programs
 
     /// <summary>Runs the pymodbus client to completion and returns its output lines.</summary>
     public static string[] RunPymodbusClient(PkiFixture pki, int port, string? certificate, params string[] operations)
+        => RunPymodbusClient(pki, port, certificate, unit: 1, operations);
+
+    public static string[] RunPymodbusClient(PkiFixture pki, int port, string? certificate, int unit, string[] operations)
     {
-        var all = new List<string> { Path.Combine(E2EEnvironment.ScriptsDirectory, "pymodbus_client.py"), "--port", port.ToString(), "--ca", pki.CaPem };
+        var all = new List<string> { Path.Combine(E2EEnvironment.ScriptsDirectory, "pymodbus_client.py"), "--port", port.ToString(), "--ca", pki.CaPem, "--unit", unit.ToString() };
 
         if (certificate is not null)
         {

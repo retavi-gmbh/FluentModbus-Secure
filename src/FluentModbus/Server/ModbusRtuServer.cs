@@ -209,8 +209,16 @@ public class ModbusRtuServer : ModbusServer
         {
             if (RequestHandler is not null && RequestHandler.IsReady)
             {
-                if (RequestHandler.Length > 0)
-                    RequestHandler.WriteResponse();
+                try
+                {
+                    if (RequestHandler.Length > 0)
+                        RequestHandler.WriteResponse();
+                }
+                catch (Exception ex)
+                {
+                    // a failed response must not end the processing of later requests
+                    Logger.LogDebug(ex, "The response could not be sent");
+                }
 
                 _ = RequestHandler.ReceiveRequestAsync();
             }

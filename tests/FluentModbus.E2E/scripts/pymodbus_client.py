@@ -23,7 +23,7 @@ parser.add_argument("--ca", required=True)
 parser.add_argument("--cert")
 parser.add_argument("--key")
 parser.add_argument("--host", default="localhost")
-parser.add_argument("--unit", type=int, default=0)
+parser.add_argument("--unit", type=int, default=1)
 parser.add_argument("ops", nargs="*")
 args = parser.parse_args()
 

@@ -310,10 +310,20 @@ public partial class ModbusTcpServer : ModbusServer
             {
                 if (requestHandler.IsReady)
                 {
-                    if (requestHandler.Length > 0)
-                        requestHandler.WriteResponse();
+                    try
+                    {
+                        if (requestHandler.Length > 0)
+                            requestHandler.WriteResponse();
 
-                    _ = requestHandler.ReceiveRequestAsync();
+                        _ = requestHandler.ReceiveRequestAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        // For example the client is gone and the response cannot be sent. Only
+                        // this connection ends; the other connections keep being served.
+                        Logger.LogDebug(ex, "The connection will be closed");
+                        requestHandler.CancelToken();
+                    }
                 }
             }
         }
