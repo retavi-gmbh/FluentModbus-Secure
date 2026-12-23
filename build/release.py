@@ -1,5 +1,5 @@
+import os
 import subprocess
-import sys
 import re
 import json
 
@@ -11,11 +11,18 @@ import version
 final_version = f"v{version.get_version(build=None)}"
 print(f"release version: {final_version}")
 
-# check if on master branch
-if not "* master" in subprocess.check_output(["git", "branch"], stdin=None, stderr=None, shell=False).decode("utf8"):
-    raise Exception("Must be on master branch.")
+# check if on the release branch (the workflow publishes only commits that are on dev)
+if not "* dev" in subprocess.check_output(["git", "branch"], stdin=None, stderr=None, shell=False).decode("utf8").splitlines():
+    raise Exception("Must be on dev branch.")
 
-print("  master branch: OK")
+print("     dev branch: OK")
+
+# The token is read from the environment. As a command line argument it would be visible in the
+# process list and end up in the shell history.
+token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+
+if not token:
+    raise Exception("Set the environment variable GITHUB_TOKEN (or GH_TOKEN) to a token that may read the releases of the repository.")
 
 # check if release version already exist
 with open("solution.json", "r") as fh:
@@ -25,7 +32,7 @@ pattern = r"https:\/\/github.com\/(.*)"
 request_url = re.sub(pattern, r"https://api.github.com/repos/\1/releases", solution_data["repository-url"])
 
 headers = {
-    "Authorization": f"token {sys.argv[1]}",
+    "Authorization": f"token {token}",
     "User-Agent": "Nexus",
     "Accept": "application/vnd.github.v3+json"
 }

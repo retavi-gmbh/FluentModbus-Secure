@@ -30,6 +30,15 @@
   MyGet feed is gone.
 - CI runs the unit and the end-to-end tests in a job separate from the one that builds the
   package, GitHub Actions are pinned to commits, and jobs only get read access by default.
+- Releases: only tags that start with `v` publish, the tagged commit must be on `dev` and the tag
+  must name the version in `version.json`. The publish job runs in the environment `nuget`, takes
+  its condition from the event instead of from a variable the build could overwrite, and pushes
+  to nuget.org before it creates the GitHub release (a version that exists already fails the
+  run). `doc/publishing.md` lists the repository settings that belong to it.
+- `build/release.py` reads the GitHub token from the environment instead of the command line.
+- Test and sample projects no longer pull in packages with known vulnerabilities
+  (`Microsoft.NET.Test.Sdk` 17.11.1, xunit 2.9.2, `Microsoft.Extensions.Logging.Console` 8.0.1);
+  two unused test dependencies are gone.
 
 ### Security fixes
 - Server: FC 16 and FC 23 took the amount of data to write from the byte count field while the

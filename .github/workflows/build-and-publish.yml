@@ -6,8 +6,9 @@ on:
       - master
       - dev
 
+    # A release tag is "v" followed by the version in version.json, for example v5.3.0.
     tags:
-      - '*'
+      - 'v*'
 
   pull_request:
 
@@ -22,7 +23,7 @@ jobs:
   build:
 
     name: Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
@@ -38,13 +39,16 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Metadata
-        run: echo "IS_RELEASE=${{ startsWith(github.ref, 'refs/tags/') }}" >> $GITHUB_ENV
-
+      # Whether this run is a release is taken from the event at every place that needs it. It
+      # is never passed on through the job's environment file, which every later step of this job
+      # (build targets, source generators, scripts) could overwrite.
       - name: Environment
+        env:
+          IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          echo "VERSION=$(python build/print_version.py ${{ github.run_number }} ${{ env.IS_RELEASE }} default)" >> $GITHUB_ENV
-          echo "$(python build/print_solution.py)" >> $GITHUB_ENV
+          echo "VERSION=$(python build/print_version.py "$RUN_NUMBER" "$IS_RELEASE" default)" >> "$GITHUB_ENV"
+          echo "$(python build/print_solution.py)" >> "$GITHUB_ENV"
 
       - name: Build
         run: dotnet build -c Release src/FluentModbus/FluentModbus.csproj
@@ -56,16 +60,12 @@ jobs:
           path: |
             artifacts/package/release/
 
-    outputs:
-      is_release: ${{ env.IS_RELEASE }}
-      version: ${{ env.VERSION }}
-
   # The tests run in a job of their own: the tools they install from other registries (pymodbus)
   # never run in the job that produces the package.
   test:
 
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     env:
       # a missing foreign tool fails the end-to-end tests instead of skipping them
@@ -104,14 +104,54 @@ jobs:
       - name: End-to-end tests
         run: dotnet test -c Release --no-build tests/FluentModbus.E2E/FluentModbus.E2E.csproj
 
+  # Checks that a release tag names what it releases. It runs without any write permission.
+  release_gate:
+
+    name: Release gate
+    runs-on: ubuntu-24.04
+
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # A release is cut from the default branch: the tagged commit must be part of it.
+      # (The checkout above fetched all branches. If dev is missing, the check fails.)
+      - name: The tagged commit is on dev
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/dev; then
+            echo "::error::The tagged commit $GITHUB_SHA is not on the branch dev."
+            exit 1
+          fi
+
+      # The package version comes from version.json, not from the tag. A tag with another name
+      # would build a package whose version says something else than the release.
+      - name: The tag names the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected="v$(python build/print_version.py 0 true default)"
+          if [ "$TAG" != "$expected" ]; then
+            echo "::error::The tag is $TAG, but version.json says $expected."
+            exit 1
+          fi
+
   publish_release:
 
-    needs: [build, test]
+    needs: [build, test, release_gate]
     name: Publish (NuGet)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
-    # Only publish when a git tag is pushed.
-    if: ${{ needs.build.outputs.is_release == 'true' }}
+    # Only publish when a release tag is pushed. The condition reads the event itself.
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+    # The environment is where the repository can require an approval before this job starts
+    # and restrict which tags may deploy (Settings > Environments > nuget). See doc/publishing.md.
+    environment: nuget
 
     permissions:
       contents: write
@@ -125,17 +165,22 @@ jobs:
           name: artifacts
           path: artifacts/package/release
 
-      - name: GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          generate_release_notes: true
-          files: artifacts/package/release/*.nupkg
-
       - name: NuGet Login (Trusted Publishing / OIDC)
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
         id: login
         with:
           user: db-retavi
 
+      # nuget.org comes first and without --skip-duplicate: a version that exists there cannot
+      # be replaced, so a second release of the same version fails here instead of creating a
+      # GitHub release with a different package of the same version.
       - name: Push to NuGet
-        run: dotnet nuget push 'artifacts/package/release/*.nupkg' --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push 'artifacts/package/release/*.nupkg' --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+
+      - name: GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          generate_release_notes: true
+          files: artifacts/package/release/*.nupkg
