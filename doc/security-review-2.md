@@ -1,0 +1,405 @@
+# Security-Review, zweite Runde
+
+Stand: 2026-12-23 · Basis: `dev` @ `cd9c120` (nach Umsetzung von S-01 bis S-21 aus
+`security-review.md`).
+
+Methode: Der Server-Protokollpfad, der TLS-/PKI-Code und der Bereich
+Lebenszyklus/Nebenläufigkeit/CI wurden je von einem unabhängigen Leser geprüft, der die
+Schlussfolgerungen der ersten Runde nicht kannte. Der Client-Pfad wurde gegen einen böswilligen
+oder fehlerhaften Server geprüft; er kam in der ersten Runde kaum vor. Jeder gemeldete Punkt wurde
+danach mit einem Test gegen einen laufenden Server oder Client nachgemessen, soweit das möglich
+war. Die Spalte „Beleg" sagt, ob ein Befund **beobachtet** oder nur aus dem Code **abgeleitet**
+ist. Gemessen wurde unter Linux mit der .NET-10-Laufzeit (net8.0-Build).
+
+## Ergebnis in Kürze
+
+- Es wurde kein Weg gefunden, an `Authorize` oder `RequestValidator` vorbei Register zu lesen oder
+  zu schreiben, und kein Zugriff außerhalb der Registerpuffer aus dem Netz. Die Korrekturen der
+  ersten Runde halten.
+- Die schweren Befunde betreffen die Verfügbarkeit im synchronen Betrieb (R2-01, R2-04), die
+  Zuordnung von Antworten im Client (R2-02) und die Veröffentlichung des Pakets (R2-03).
+- R2-02, R2-04, R2-14, R2-15, R2-16 und R2-17 liegen im geerbten Upstream-Code.
+- Was davon behoben ist, steht unter „Stand der Behebung" am Ende. Der Text der Befunde
+  beschreibt den Stand der Basis und ist unverändert.
+
+## Befunde
+
+| ID | Schwere | Befund | Beleg |
+|---|---|---|---|
+| R2-01 | hoch | Synchroner TCP-/TLS-Server: ein Client, der nicht liest, hält den Server dauerhaft an | beobachtet |
+| R2-02 | hoch | Synchroner Client ordnet verspätete Antworten der falschen Anfrage zu | beobachtet |
+| R2-03 | hoch | Jeder mit Schreibrecht im Repo kann ein Paket auf nuget.org veröffentlichen | abgeleitet, Einstellungen geprüft |
+| R2-04 | hoch | Synchroner RTU-Server antwortet nach einem Frame für eine andere Unit nie wieder | beobachtet |
+| R2-05 | mittel | `Dispose()` ohne `Stop()` beendet den TCP-Server nicht | beobachtet |
+| R2-06 | mittel | Ein vertrautes Zertifikat mit CA-Eigenschaft kann Zertifikate mit beliebiger Rolle ausstellen | beobachtet |
+| R2-07 | mittel | Server ruft vor der Authentifizierung eine Adresse aus dem Client-Zertifikat ab | beobachtet |
+| R2-08 | mittel | `RevocationMode.Online` funktioniert mit `TrustedRootCertificates` nicht | beobachtet |
+| R2-09 | mittel | Asynchroner Server: Clients, die nicht lesen, belegen je einen Pool-Thread | beobachtet |
+| R2-10 | mittel | Log: Steuerzeichen aus fremden Zertifikaten, keine Mengenbegrenzung, Schreiben unter dem Lock | teils beobachtet |
+| R2-11 | mittel | Zähler laufender Handshakes wird nach einem Neustart negativ, Grenzen verdoppeln sich | beobachtet |
+| R2-12 | mittel | Handshake-Grenzen lassen sich umgehen oder als Aussperrung nutzen | abgeleitet |
+| R2-13 | mittel | CI: Die Bedingung „nur bei Tag veröffentlichen" ist eine vom Build überschreibbare Variable | abgeleitet |
+| R2-14 | niedrig | Synchroner Server führt Restbytes einer abgelehnten Anfrage aus, wenn die Antwort nicht gesendet werden kann | beobachtet |
+| R2-15 | niedrig | Fehlerantwort auf Function Codes ab 0x80 verliert das Fehlerbit | beobachtet |
+| R2-16 | niedrig | `SpanExtensions` liest und schreibt über das Ende des Spans hinaus | beobachtet |
+| R2-17 | niedrig | Client prüft Antworten kaum und hat keine Zeitgrenzen | beobachtet |
+| R2-18 | niedrig | Sperrlisten: vier Randfälle | teils beobachtet |
+| R2-19 | niedrig | Optionen werden je Verbindung neu gelesen, aber nur beim Start geprüft | abgeleitet |
+| R2-20 | niedrig | Einstellungen, die nicht tun, was sie sagen | beobachtet |
+| R2-21 | niedrig | Ungesicherter Server ohne Verbindungsgrenze als Standard | abgeleitet |
+| R2-22 | niedrig | Ein Logger, der eine Exception wirft, verliert Handshake-Plätze oder beendet die Schleifen | abgeleitet |
+| R2-23 | niedrig | Weitere abgeleitete Punkte im Lebenszyklus | abgeleitet |
+| R2-24 | niedrig | Abhängigkeiten und Release-Werkzeuge | geprüft |
+
+### R2-01 Synchroner Server: ein Client, der nicht liest, hält den Server an
+
+`ModbusTcpRequestHandler.OnResponseReady` schreibt die Antwort blockierend und ohne Zeitgrenze.
+Im synchronen Betrieb (`isAsynchronous: false`) geschieht das in `ProcessRequests` unter `Lock`.
+
+Beobachtet: Ein Client mit kleinem Empfangspuffer schickt fortlaufend FC 3 für 125 Register und
+liest nie. Danach bekam ein zweiter, normaler Client keine Antwort mehr (Zeitüberschreitung), und
+`Stop()` kehrte erst zurück, nachdem der erste Client seine Verbindung geschlossen hatte.
+Aufräumschleife und Annahme neuer Verbindungen warten auf denselben Lock.
+
+Bei mbaps braucht der Client ein gültiges Zertifikat, aber keine Rechte: Auch abgelehnte
+Anfragen werden beantwortet.
+
+### R2-02 Synchroner Client ordnet verspätete Antworten falsch zu
+
+`ModbusTcpClient.TransceiveFrame` liest Transaction Identifier und Unit der Antwort und verwirft
+beide. Nach einer Zeitüberschreitung bleibt die Verbindung offen.
+
+Beobachtet (mit und ohne TLS, `ReadTimeout` 300 ms, erste Antwort nach 800 ms):
+
+| Anfrage | erwartet | erhalten |
+|---|---|---|
+| Register 1 | 0x1001 | `IOException` (Zeitüberschreitung) |
+| Register 2 | 0x1002 | 0x1001 |
+| Register 3 | 0x1003 | 0x1002 |
+
+Der Aufrufer erhält ohne Fehler den Wert eines anderen Registers. Der asynchrone Client ist nicht
+betroffen: Er schließt die Verbindung bei Zeitüberschreitung und Abbruch.
+
+### R2-03 Veröffentlichung auf nuget.org ohne zweite Schranke
+
+`.github/workflows/build-and-publish.yml` veröffentlicht bei jedem Tag (`tags: '*'`). Der Job
+`publish_release` hat kein `environment`, und es wird nicht geprüft, ob der getaggte Commit auf
+`dev` liegt. Die Einstellungen des Repos wurden über die API gelesen: kein Ruleset, `dev` ist
+nicht geschützt, keine Environments.
+
+Folge: Wer in das Repo pushen darf, kann einen beliebigen Commit taggen (auch mit geänderter
+Workflow-Datei gleichen Namens) und damit ein Paket veröffentlichen. Eine Version auf nuget.org
+lässt sich nicht ersetzen. Welche Bedingungen die Trusted-Publishing-Regel auf nuget.org stellt,
+ist von hier aus nicht einsehbar.
+
+Außerdem: Ein Tag bei unveränderter `version.json` erzeugt ein GitHub-Release mit neu gebautem
+Paket, während `--skip-duplicate` das ältere Paket auf nuget.org behält – zwei verschiedene
+Binärdateien mit derselben Version.
+
+### R2-04 Synchroner RTU-Server wird taub
+
+`ModbusRtuRequestHandler.ReceiveRequestAsync` setzt `IsReady` nur dann wieder auf `true`, wenn
+ein Frame für die eigene Unit ankam. `ModbusRtuServer.ProcessRequests` startet den nächsten
+Empfang nur bei `IsReady`.
+
+Beobachtet: Server für Unit 1; nach einem gültigen Frame für Unit 2 blieb jede weitere Anfrage
+an Unit 1 unbeantwortet. Laut Code tritt dasselbe nach der ersten Zeitüberschreitung beim Lesen
+ein (eine Sekunde Ruhe auf dem Bus); das wurde nicht gemessen.
+
+### R2-05 `Dispose()` ohne `Stop()` beendet den TCP-Server nicht
+
+`ModbusServer.Dispose` ruft nur `StopProcessing()`. Listener und Verbindungen schließt allein
+`ModbusTcpServer.Stop()`. README und `doc/index.md` zeigen `using var server` bzw.
+`server.Dispose()` als Abschluss.
+
+Beobachtet (mbaps, asynchroner Betrieb): Nach `Dispose()` wurde ein Schreibbefehl beantwortet und
+ausgeführt, auch 4,5 Sekunden später; der Port blieb belegt. Da die Aufräumschleife beendet ist,
+gilt für diese Verbindungen keine Zeitgrenze mehr. Gleiche Klasse wie S-05.
+
+### R2-06 Vertrautes Zertifikat mit CA-Eigenschaft stellt Rollen aus
+
+`BuildValidationCallback` akzeptiert ein vertrautes Zertifikat an jeder Stelle der Kette. Steht
+in `TrustedRootCertificates` ein einzelnes Gegenstellen-Zertifikat, das selbst ausstellen darf
+(`openssl req -x509` setzt `CA:TRUE`), kann sein Inhaber Zertifikate mit beliebiger Rolle
+ausstellen.
+
+Beobachtet: Der Server vertraut nur einem selbstsignierten Client-Zertifikat ohne Rolle. Ein
+damit ausgestelltes Zertifikat mit der Rolle `operator` wurde angenommen und durfte schreiben.
+Nicht betroffen sind vertraute Zertifikate mit `CA:FALSE` oder ohne `keyCertSign`.
+
+### R2-07 Abruf einer Adresse aus dem Zertifikat vor der Authentifizierung
+
+Die eigene `X509Chain` lässt das Nachladen fehlender Aussteller-Zertifikate (AIA) eingeschaltet.
+
+Beobachtet: Ein Client mit einem Zertifikat einer unbekannten CA, das eine „CA Issuers"-Adresse
+nennt, löste zwei HTTP-Anfragen des Servers an diese Adresse aus. Der Client muss dafür nichts
+nachweisen. Der Abruf läuft im Validierungs-Callback und wird von `HandshakeTimeout` nicht
+unterbrochen (abgeleitet).
+
+### R2-08 `RevocationMode.Online` funktioniert nicht
+
+Beobachtet: Mit `TrustedRootCertificates` und `RevocationMode.Online` wurde jedes Client-
+Zertifikat abgelehnt (`RevocationStatusUnknown, OfflineRevocation`), auch eines ohne
+Sperrlisten-Adresse; die Sperrlisten-Adresse wurde nie abgerufen (0 HTTP-Anfragen). Dasselbe
+Zertifikat wurde ohne Sperrprüfung angenommen.
+
+Der unabhängige Leser kommt aus dem Quelltext von .NET 8 zum umgekehrten Ergebnis: Die Prüfung
+werde dort übersprungen und ein gesperrtes Zertifikat angenommen. Das ließ sich hier nicht
+messen (nur die .NET-10-Laufzeit ist installiert). In beiden Fällen tut die Einstellung nicht,
+was die Anleitung beschreibt. Ursache ist, dass die private CA nur im `ExtraStore` liegt statt
+in einem `CustomTrustStore`.
+
+### R2-09 Asynchroner Server: Clients, die nicht lesen
+
+Dieselbe blockierende Schreiboperation läuft im asynchronen Betrieb auf einem Pool-Thread je
+Verbindung, bis die Aufräumschleife die Verbindung nach `ConnectionTimeout` schließt.
+
+Beobachtet (ungesicherter Server, 16 Kerne): 40 solche Verbindungen; nach 2,5 Sekunden waren
+erst 20 angenommen, und ein normaler Client bekam innerhalb von 5 Sekunden keine Antwort. Sechs
+Sekunden nach Ablauf von `ConnectionTimeout` (4 s) waren noch 4 Verbindungen offen. `Stop()`
+kehrte zurück.
+
+### R2-10 Log
+
+- Beobachtet: Der Betreff eines nicht vertrauten Zertifikats gelangt in den Eintrag 8020.
+  Zeilenumbrüche werden aus dem Text entfernt, ESC und andere Steuerzeichen nicht. Die
+  mitgegebene Exception enthält den Betreff unverändert, mit Zeilenumbruch; Senken, die
+  `ex.ToString()` schreiben, geben damit eine gefälschte Zeile aus.
+- Abgeleitet: 8020 und 8023 werden je Verbindung ohne Drosselung geschrieben; ein Host ohne
+  Zertifikat kann sie in beliebiger Menge erzeugen.
+- Abgeleitet: 8023 und die Einträge der Aufräumschleife werden unter `Lock` geschrieben. Eine
+  langsame Senke verzögert dann die Bearbeitung aller Anfragen.
+
+### R2-11 Zähler laufender Handshakes nach Neustart
+
+`Start` setzt `_pendingConnectionCount` auf 0, während Handshakes des vorigen Starts ihren Platz
+noch halten; deren Freigabe zählt danach weiter herunter.
+
+Beobachtet: Grenze 3, drei hängende Handshakes, Neustart (mit und ohne `Stop()`): Zähler danach
+−3, und der Server hielt 6 statt 3 hängende Handshakes offen. Der Fehler summiert sich über
+Neustarts und gilt auch für `MaxConnections`.
+
+### R2-12 Handshake-Grenzen
+
+Abgeleitet: Der Schlüssel der Grenze je Adresse ist die vollständige Adresse. Ein Host mit einem
+IPv6-/64-Netz oder acht IPv4-Adressen kann alle 32 Plätze belegen; neue Clients werden dann vor
+dem Handshake abgewiesen. Hinter einer gemeinsamen NAT-Adresse kann ein Host die vier Plätze
+aller anderen belegen. Laufende Handshakes zählen gegen `MaxConnections`.
+
+### R2-13 CI: überschreibbare Bedingung
+
+`IS_RELEASE` wird im Build-Job nach `$GITHUB_ENV` geschrieben und am Ende als Job-Ausgabe
+gelesen. Alles, was danach im Build-Job läuft (MSBuild-Ziele, der Quellgenerator PolySharp,
+`build/*.py`), kann den Wert überschreiben und so die Veröffentlichung ohne Tag auslösen.
+
+### R2-14 Restbytes nach fehlgeschlagener Antwort
+
+Schlägt im synchronen Betrieb das Senden einer Antwort fehl, bleibt der Handler bereit, und der
+nächste Durchlauf liest ab der alten Leseposition weiter.
+
+Beobachtet: FC 16 mit Menge 0 und den Nutzdaten `06 00 05 12 34`, danach Verbindungsabbruch.
+Register 5 wurde anschließend geschrieben. `RequestValidator` wurde dafür aufgerufen; es wird
+keine Prüfung umgangen.
+
+### R2-15 Fehlerbit
+
+Beobachtet: Auf FC 0x83 antwortet der Server mit `03 01`, auf 0x80 mit `00 01`. Die Addition von
+0x80 läuft über.
+
+### R2-16 `SpanExtensions`
+
+Beobachtet: `SetBigEndian<long>(3, …)` auf einem Span mit 4 Registern überschrieb 3 Register
+dahinter; `GetBigEndian<long>(3)` las sie. Geprüft wird nur die Adresse, nicht die Größe des
+Typs. Die Bibliothek ruft diese Methoden nicht mit Adressen eines Clients auf; betroffen ist
+Anwendungscode, der es tut.
+
+### R2-17 Client
+
+Beobachtet:
+
+- Antwort mit drei statt einem Register: alle drei werden zurückgegeben.
+- Falsches Byte-Count-Feld, falscher Transaction Identifier, falsche Unit: angenommen.
+- Fehlerantwort ohne Fehlercode: Der Client liest ein Byte der eigenen Anfrage als Code.
+- `ReadTimeout` und `WriteTimeout` stehen als Standard auf unendlich.
+- Nach einem abgelehnten TLS-Handshake wirft der nächste Aufruf eine `NullReferenceException`.
+
+### R2-18 Sperrlisten
+
+- Beobachtet: Eine partitionierte Liste wird nur erkannt, wenn ihr Issuing Distribution Point als
+  kritisch markiert ist; sonst gilt sie als vollständige Liste der CA.
+- Beobachtet: Eine Liste mit „Next Update" 9999-12-31 lässt sich laden, danach scheitert jeder
+  Handshake mit einer `ArgumentOutOfRangeException` (Überlauf bei der Uhren-Toleranz).
+- Beobachtet: Aus einer PEM-Datei mit mehreren Listen wird nur die erste geladen, ohne Hinweis.
+- Abgeleitet: Es gibt keinen Schutz davor, dass eine ältere, gültig signierte Liste
+  zurückgespielt wird (kein Vergleich von CRL-Nummer oder „This Update").
+
+### R2-19 Optionen zur Laufzeit
+
+Das Optionsobjekt wird je Verbindung neu gelesen. Leert eine Anwendung
+`TrustedRootCertificates` zur Laufzeit (etwa beim Wechsel der CA), prüft `SslStream` für
+Handshakes in diesem Moment gegen den Speicher des Betriebssystems, obwohl
+`UseSystemTrustStore` aus ist. Ein nachträglich gesetzter Callback schaltet die Offline-
+Sperrprüfung ohne Meldung ab.
+
+### R2-20 Einstellungen, die nicht tun, was sie sagen
+
+Beobachtet, beide schlagen zur sicheren Seite fehl:
+
+- `RequireClientCertificate = false` zusammen mit `TrustedRootCertificates`: Ein Client ohne
+  Zertifikat wird abgelehnt.
+- `CreateRoleExtension(role, critical: true)`: Ein solches Zertifikat wird von der eigenen
+  Prüfung abgelehnt (`HasNotSupportedCriticalExtension`).
+
+Abgeleitet: Das Client-Zertifikat der Sitzung wird beim Schließen der Verbindung freigegeben,
+bevor auf eine laufende Anfrage gewartet wird; ein Callback kann ein freigegebenes Objekt
+erhalten.
+
+### R2-21 Ungesicherter Server
+
+`MaxConnections` ist als Standard 0 (unbegrenzt), und für ungesicherte Verbindungen gibt es
+keine Grenze je Adresse. Frames für eine nicht bediente Unit halten eine Verbindung ohne Antwort
+offen.
+
+### R2-22 Logger, der wirft
+
+In `HandleAcceptedClientAsync` wird vor dem Schließen und vor der Freigabe des Handshake-Platzes
+protokolliert. Wirft der Logger, bleibt der Platz belegt. Die Log-Aufrufe in der Annahme- und
+der Aufräumschleife sind nicht abgesichert.
+
+### R2-23 Weitere abgeleitete Punkte
+
+- `Start` ohne `Stop` oder mit `leaveOpen`: Der alte Listener bleibt gebunden, und die alte
+  Annahmeschleife nimmt noch eine Verbindung an und schließt sie.
+- Synchroner Betrieb mit mehreren Units: Eine Flut von Frames für eine unbekannte Unit kann die
+  Bearbeitung unter `Lock` festhalten.
+- Synchroner Betrieb: Der Frame-Puffer geht an den Pool zurück, während ein Empfang noch laufen
+  kann.
+- `MaxSessionLifetime` hängt an der Systemuhr; ein Zurückstellen verlängert die Sitzung. Der
+  Ablauf einer Zwischen-CA wird nicht verfolgt.
+- Eine fehlgeschlagene Annahme kostet eine Sekunde Pause.
+
+### R2-24 Abhängigkeiten und Release-Werkzeuge
+
+- Bibliothek: keine Pakete mit bekannten Schwachstellen. Für netstandard2.0/2.1 sind
+  `Microsoft.Extensions.Logging.Abstractions`, `System.IO.Ports` und
+  `System.Runtime.CompilerServices.Unsafe` 5.0.0 als veraltet markiert.
+- Nur Testprojekt `FluentModbus.Tests`: über `Microsoft.NET.Test.Sdk` 16.9.4 kommen
+  `Newtonsoft.Json` 9.0.1, `System.Net.Http` 4.3.0 und `System.Text.RegularExpressions` 4.3.0 mit
+  Meldungen der Stufe „hoch". Sie gelangen nicht ins Paket.
+- Keine Sperrdatei für NuGet-Pakete; `ubuntu-latest`, `8.0.x` und Python `3.13` sind nicht
+  festgelegt.
+- `build/release.py` nimmt das GitHub-Token als Kommandozeilenargument;
+  `doc/publishing.md` beschreibt noch einen dauerhaften `NUGET_API_KEY`.
+
+## Was in Ordnung ist
+
+- Geprüfter Bereich und tatsächlich gelesener oder geschriebener Bereich stimmen bei allen
+  Function Codes überein; die Rechnung läuft in `int`.
+- TCP-Rahmung: Längenfeld, Teil-Lesevorgänge, mehrere Anfragen in einem Segment.
+- Exceptions in `Authorize`, `RequestValidator` und den Ereignissen werden abgefangen.
+- Kettenprüfung: Signaturen, CA-Eigenschaft, Pfadlänge, Gültigkeit und Verwendungszweck werden
+  geprüft; mitgeschickte Zwischenzertifikate werden nicht vertraut.
+- Rollen-Parser und Sperrlisten-Parser: nur `CryptographicException` nach außen; Signatur über
+  die exakten Bytes; mehrere Listen einer CA werden vereinigt.
+- Nur TLS 1.2 und 1.3, keine Neuverhandlung.
+- Client: Nach einem abgelehnten Handshake geht nichts im Klartext hinaus (0 Bytes beobachtet).
+- `Stop()` gegen späte Handshakes; Anfragen nach Sitzungsende werden abgelehnt.
+- CI: `pull_request` statt `pull_request_target`, keine Einschleusung über `${{ }}`, Pakete nur
+  von nuget.org, `pymodbus` mit Prüfsumme.
+
+## Stand der Behebung
+
+Stand: 2026-12-23. Die Befunde wurden auf sechs Branches behoben, die aufeinander aufbauen.
+Für jeden beobachteten Befund gibt es Regressionstests; sie wurden zuerst gegen den
+unkorrigierten Stand ausgeführt („vorher") und dann gegen die Korrektur. Endstand: 429
+Unit-Tests bestanden, 1 übersprungen; 52 End-to-End-Tests bestanden (pymodbus 3.13.0,
+openssl 3.5); gemessen unter Linux mit der .NET-10-Laufzeit (Debug- und Release-Build) und mit
+der .NET-8-Laufzeit 8.0.34 (Release-Build, wie in der CI).
+
+| Branch | Befunde | Tests, die vor der Korrektur fehlschlugen |
+|---|---|---|
+| `fix/server-response-path` | R2-01, R2-04, R2-09, R2-14, R2-15, Teile von R2-21 und R2-23 | 11 von 16 |
+| `fix/connection-accounting` | R2-05, R2-10, R2-11, R2-12, R2-22, Teile von R2-21 und R2-23 | 12 von 13 lauffähigen |
+| `fix/pki-hardening` | R2-06, R2-07, R2-08, R2-18, R2-19, R2-20, Sitzungsende aus R2-23 | 13 (von 39 lauffähigen der beiden betroffenen Testklassen, alte Tests eingeschlossen) |
+| `fix/span-extensions-bounds` | R2-16 | 7 von 11 |
+| `fix/client-response-validation` | R2-02, R2-17, dazu die RTU-Clients | 115 von 151 |
+| `chore/release-gate` | R2-03 (Anteil im Workflow), R2-13, R2-24 | – |
+
+„Lauffähig" heißt: Tests, die eine erst mit der Korrektur eingeführte Methode oder Eigenschaft
+brauchen, lassen sich gegen den alten Stand nicht übersetzen und zählen nicht mit. Tests, die
+vorher schon bestanden, sind Gegenproben (das erlaubte Verhalten bleibt erlaubt) oder die unten
+genannten nicht nachvollzogenen Punkte.
+
+### Was sich je Befund geändert hat
+
+| ID | Stand | Änderung |
+|---|---|---|
+| R2-01, R2-09 | behoben | Antworten werden außerhalb des Server-Locks und mit Zeitgrenze gesendet (`SendTimeout`, Standard 5 s); danach wird die Verbindung geschlossen. |
+| R2-02, R2-17 | behoben | TCP-Client vergleicht Transaction Identifier und Unit; alle Clients prüfen Länge, Byte-Count und das Echo bei Schreibantworten. Nach jeder gescheiterten Anfrage wird die Verbindung geschlossen. Zeitgrenzen stehen als Standard auf 5 s und gelten für die ganze Antwort. |
+| R2-03 | teilweise | Im Workflow: nur Tags `v*`, getaggter Commit muss auf `dev` liegen, Tag muss der Version entsprechen, Job läuft im Environment `nuget`, nuget.org vor dem GitHub-Release und ohne `--skip-duplicate`. **Offen:** die Einstellungen im Repo und auf nuget.org (siehe unten). |
+| R2-04 | behoben | Der synchrone RTU-Server empfängt nach einem Frame für eine andere Unit weiter. |
+| R2-05 | behoben | `Dispose()` beendet den Server wie `Stop()`. |
+| R2-06 | behoben | Neue Option `TrustedPeerCertificates` für einzeln vertraute Zertifikate; sie stellen nie etwas aus. Ein Zertifikat aus `TrustedRootCertificates` gilt nur noch als Aussteller. |
+| R2-07 | behoben | Kein Abruf von Aussteller-Zertifikaten, weder in der eigenen Kette noch in der von `SslStream`. |
+| R2-08 | behoben | `Online` arbeitet mit `TrustedRootCertificates` (net8.0, selbstsignierte Roots); andere Kombinationen werden beim Start abgelehnt. |
+| R2-10 | behoben | Fremde Texte werden für das Log maskiert und gekürzt, 8020/8023 sind in der Menge begrenzt, die Exception steht in einem eigenen Debug-Eintrag, geschrieben wird außerhalb des Locks. |
+| R2-11 | behoben | Laufende Handshakes werden als Liste geführt und überleben einen Neustart; die Freigabe ist idempotent. |
+| R2-12 | behoben | Schlüssel je Adresse ist bei IPv6 das /64-Netz. Ist eine Grenze erreicht, weicht der älteste laufende Handshake statt der neuen Verbindung. Neu: `MaxConnectionsPerAddress`. |
+| R2-13 | behoben | Die Bedingung der Veröffentlichung liest das Ereignis selbst. |
+| R2-14, R2-15 | behoben | Nach einer nicht gesendeten Antwort wird die Verbindung geschlossen; die Fehlerantwort setzt das Fehlerbit auf den rohen Function Code. |
+| R2-16 | behoben | Die Zugriffsmethoden prüfen die Größe des Werts. |
+| R2-18 | behoben | Issuing Distribution Point gilt unabhängig von der Markierung als nicht unterstützt; kein Überlauf; `Load` lehnt mehrere Listen ab, `LoadAll` lädt sie; `UpdateRevocationLists` lehnt ältere Listen ab (CRL-Nummer, sonst „This Update"). |
+| R2-19 | behoben | Der Server arbeitet mit einer Kopie der Optionen vom Start. |
+| R2-20 | behoben | `RequireClientCertificate = false` nimmt Clients ohne Zertifikat an (ohne Rolle); eine kritische Rollen-Erweiterung wird angenommen; die Sitzung wird erst nach dem Ende der laufenden Anfrage freigegeben. |
+| R2-21 | behoben | `MaxConnections` steht als Standard auf 100; nur beantwortete Anfragen setzen die Leerlaufzeit zurück. |
+| R2-22 | behoben | Der Logger ist gekapselt; eine Exception aus dem Logger bleibt folgenlos. |
+| R2-23 | behoben | `Start` beendet den vorigen Start; der Puffer geht erst nach dem Ende des Empfangs an den Pool zurück; die Sitzungsdauer läuft über eine monotone Uhr und endet auch mit dem Ablauf einer Zwischen-CA; die Pause nach einer fehlgeschlagenen Annahme wächst erst bei Wiederholung. |
+| R2-24 | teilweise | Test- und Beispielprojekte ohne Pakete mit bekannten Schwachstellen; Runner-Image festgelegt; `release.py` liest das Token aus der Umgebung; `doc/publishing.md` beschreibt Trusted Publishing. **Offen:** siehe unten. |
+
+### Nicht nachvollzogen
+
+Zwei abgeleitete Punkte aus R2-23 ließen sich mit einem Test nicht herbeiführen. Der Code wurde
+an diesen Stellen trotzdem umgebaut, ein Nachweis des Fehlers fehlt aber:
+
+- Flut von Frames für eine unbekannte Unit im synchronen Betrieb: Der Test bestand schon vor der
+  Korrektur.
+- Die alte Annahmeschleife nimmt nach einem Neustart auf demselben Listener noch eine Verbindung
+  an und schließt sie: Der Test bestand schon vor der Korrektur.
+
+### Offen
+
+- **R2-03, Einstellungen außerhalb der Dateien:** Das Environment `nuget` hat noch keine
+  Freigaberegel, es gibt kein Ruleset für Tags `v*` und keines für `dev`, und die Regel auf
+  nuget.org ist nicht an das Environment gebunden. Ohne diese Einstellungen hält der Workflow
+  nur Versehen auf: Ein Tag kann auf einen Commit mit geänderter Workflow-Datei zeigen. Die
+  Schritte stehen in `publishing.md`. Ob die bestehende Regel auf nuget.org einen Job annimmt,
+  der in einem Environment läuft, ist nicht dokumentiert und nicht geprüft.
+- **R2-24:** keine Sperrdatei für NuGet-Pakete; das .NET SDK (`8.0.x`) und Python (`3.13`) sind
+  nicht auf eine Patch-Version festgelegt. Die als veraltet markierten Pakete der
+  netstandard-Ziele (Version 5.0.0, ohne bekannte Schwachstelle) sind unverändert: Ein Anheben
+  ändert die Mindestversionen für Anwendungen, die das Paket nutzen, und gehört zur
+  Entscheidung über die nächste Version.
+- **Clients, bewusst nicht geändert:**
+  - Eigene Implementierungen von `IModbusRtuSerialPort` bekommen den Eingangspuffer nicht
+    verworfen (dafür müsste die öffentliche Schnittstelle wachsen). RTU hat keinen Transaction
+    Identifier: Eine verspätete Antwort gleicher Form, die nach dem Verwerfen eintrifft, ist
+    nicht von der richtigen zu unterscheiden.
+  - Der serielle Client hat keine Zeitgrenze für die ganze Antwort; sie ergibt sich aus 256
+    Bytes mal dem Lese-Timeout des Ports.
+  - Auf einen von außen übergebenen `TcpClient` werden die Zeitgrenzen des Clients weiterhin
+    nicht angewendet.
+- **Verhaltensänderungen**, die bestehende Anwendungen betreffen, stehen im `CHANGELOG.md` unter
+  „Changed behaviour". Die wichtigsten: selbstsignierte Zertifikate gehören nach
+  `TrustedPeerCertificates`; Gegenstellen müssen Zwischenzertifikate mitsenden; ein Client
+  schließt nach einer gescheiterten Anfrage die Verbindung; `MaxConnections` ist 100.
+
+## Nicht geprüft
+
+- Windows (Schannel) und netstandard2.1 zur Laufzeit; im Review auch die .NET-8-Laufzeit (siehe
+  R2-08). Die Korrekturen wurden unter Linux mit den Laufzeiten .NET 10 und .NET 8 ausgeführt,
+  nicht unter Windows und nicht mit den netstandard-Builds.
+- `ModbusRtuClient` und `ModbusRtuOverTcpClient` (im Review; bei der Behebung von R2-02 und
+  R2-17 wurden sie mit geprüft, an einem echten seriellen Port nur über ein Pseudo-Terminal).
+- Verhalten unter Last über die genannten Messungen hinaus.
+- Die Trusted-Publishing-Regel auf nuget.org.
+- Ein echtes mbaps-Gerät als Gegenstelle.
