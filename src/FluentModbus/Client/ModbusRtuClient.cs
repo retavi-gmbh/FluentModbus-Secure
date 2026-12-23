@@ -14,10 +14,6 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
 
     // null while the client is not connected
     private (IModbusRtuSerialPort Value, bool IsInternal)? _serialPort;
-
-    // the serial port behind an internal _serialPort, to discard what arrived before a request
-    private SerialPort? _internalSerialPort;
-
     private ModbusFrameBuffer _frameBuffer = default!;
 
     #endregion
@@ -93,7 +89,7 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     /// <param name="endianness">Specifies the endianness of the data exchanged with the Modbus server.</param>
     public void Connect(string port, ModbusEndianness endianness)
     {
-        var serialPort = new SerialPort(port)
+        var serialPort = new ModbusRtuSerialPort(new SerialPort(port)
         {
             BaudRate = BaudRate,
             Handshake = Handshake,
@@ -101,11 +97,9 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
             StopBits = StopBits,
             ReadTimeout = ReadTimeout,
             WriteTimeout = WriteTimeout
-        };
+        });
 
-        Initialize(new ModbusRtuSerialPort(serialPort), isInternal: true, endianness);
-
-        _internalSerialPort = serialPort;
+        Initialize(serialPort, isInternal: true, endianness);
     }
 
     /// <summary>
@@ -161,7 +155,6 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
             _serialPort.Value.Value.Close();
 
         _serialPort = null;
-        _internalSerialPort = null;
 
         _frameBuffer?.Dispose();
     }
@@ -208,9 +201,10 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
 
         // What is in the input buffer now was received before this request is sent: a response
         // that came too late, or noise. An RTU frame has no transaction identifier, so it could
-        // not be told from the answer to this request. (Only possible for a port the client has
-        // opened itself; IModbusRtuSerialPort has no such operation.)
-        _internalSerialPort?.DiscardInBuffer();
+        // not be told from the answer to this request. (IModbusRtuSerialPort has no such
+        // operation, so this is possible for a ModbusRtuSerialPort only.)
+        if (_serialPort!.Value.Value is IModbusRtuSerialPortInput serialPortInput)
+            serialPortInput.DiscardInBuffer();
 
         // send request
         _serialPort!.Value.Value.Write(_frameBuffer.Buffer, 0, frameLength);

@@ -47,9 +47,10 @@ public partial class ModbusRtuClient
 
         // What is in the input buffer now was received before this request is sent: a response
         // that came too late, or noise. An RTU frame has no transaction identifier, so it could
-        // not be told from the answer to this request. (Only possible for a port the client has
-        // opened itself; IModbusRtuSerialPort has no such operation.)
-        _internalSerialPort?.DiscardInBuffer();
+        // not be told from the answer to this request. (IModbusRtuSerialPort has no such
+        // operation, so this is possible for a ModbusRtuSerialPort only.)
+        if (_serialPort!.Value.Value is IModbusRtuSerialPortInput serialPortInput)
+            serialPortInput.DiscardInBuffer();
 
         // send request
         await _serialPort!.Value.Value.WriteAsync(_frameBuffer.Buffer, 0, frameLength, cancellationToken).ConfigureAwait(false);

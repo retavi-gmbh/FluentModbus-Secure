@@ -263,6 +263,63 @@ public class ClientResponseValidationTests : IClassFixture<XUnitFixture>, IClass
         }
     }
 
+    /// <summary>
+    /// An in-memory serial port with an input buffer like a real one: what arrives stays there
+    /// until it is read or discarded.
+    /// </summary>
+    private sealed class BufferingSerialPort : IModbusRtuSerialPort, IModbusRtuSerialPortInput
+    {
+        public Queue<byte[]> Input { get; } = new();
+
+        /// <summary>What the device answers to a request; <see langword="null"/> means it stays silent.</summary>
+        public Func<byte[], byte[]?> Answer { get; set; } = _ => null;
+
+        public string PortName => "buffering test port";
+
+        public bool IsOpen { get; private set; }
+
+        public void Open() => IsOpen = true;
+
+        public void Close() => IsOpen = false;
+
+        public void DiscardInBuffer() => Input.Clear();
+
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            if (Input.Count == 0)
+                throw new TimeoutException("The buffering serial port has no more data.");
+
+            var chunk = Input.Dequeue();
+            Buffer.BlockCopy(chunk, 0, buffer, offset, chunk.Length);
+
+            return chunk.Length;
+        }
+
+        public Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            try
+            {
+                return Task.FromResult(Read(buffer, offset, count));
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException<int>(ex);
+            }
+        }
+
+        public void Write(byte[] buffer, int offset, int count)
+        {
+            if (Answer(buffer.AsSpan(offset, count).ToArray()) is byte[] response)
+                Input.Enqueue(response);
+        }
+
+        public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            Write(buffer, offset, count);
+            return Task.CompletedTask;
+        }
+    }
+
     /// <summary>Thrown by a scripted peer that has sent far more than any client may accept.</summary>
     private sealed class FloodNotStoppedException : Exception
     {
@@ -1307,6 +1364,33 @@ public class ClientResponseValidationTests : IClassFixture<XUnitFixture>, IClass
 
         // Act / Assert
         Assert.Equal(0x1001, await ReadRegisterAsync(client, isAsync, address: 1));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rtu_LateResponse_IsNotTakenAsTheAnswerToTheNextRequest(bool isAsync)
+    {
+        // Arrange
+        var serialPort = new BufferingSerialPort();
+
+        using var client = new ModbusRtuClient();
+        client.Initialize(serialPort, ModbusEndianness.BigEndian);
+
+        // Act: the device does not answer request 1 in time ...
+        var timeout = await RtuRead(client, isAsync, address: 1);
+
+        // ... its answer arrives afterwards and waits in the input buffer ...
+        serialPort.Input.Enqueue(RtuFrame(0x01, 0x03, 0x02, 0x10, 0x01));
+
+        // ... and request 2 is answered in time.
+        serialPort.Answer = request => RtuFrame(0x01, 0x03, 0x02, 0x10, request[3]);
+
+        var actual = await ReadRegisterAsync(client, isAsync, address: 2);
+
+        // Assert
+        Assert.IsType<TimeoutException>(timeout);
+        Assert.Equal(0x1002, actual);
     }
 
     [Theory]

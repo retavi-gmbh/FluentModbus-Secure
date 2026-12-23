@@ -5,7 +5,7 @@ namespace FluentModbus;
 /// <summary>
 /// A wrapper for a <see cref="SerialPort" />.
 /// </summary>
-public class ModbusRtuSerialPort : IModbusRtuSerialPort
+public class ModbusRtuSerialPort : IModbusRtuSerialPort, IModbusRtuSerialPortInput
 {
     #region Fields
 
@@ -159,6 +159,11 @@ public class ModbusRtuSerialPort : IModbusRtuSerialPort
                 throw new TimeoutException("The asynchronous write operation timed out.");
             }
         }
+    }
+
+    void IModbusRtuSerialPortInput.DiscardInBuffer()
+    {
+        _serialPort.DiscardInBuffer();
     }
 
     #endregion
