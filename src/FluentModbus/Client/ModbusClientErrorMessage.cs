@@ -23,6 +23,8 @@ internal static class ModbusClientErrorMessage
 
     public const string ReadTimeout = "The asynchronous read operation timed out.";
 
+    public const string ResponseTimeout = "The response was not complete within the read timeout.";
+
     public const string WriteTimeout = "The asynchronous write operation timed out.";
 
     public const string Cancelled = "The request was cancelled.";

@@ -938,6 +938,64 @@ public class ClientResponseValidationTests : IClassFixture<XUnitFixture>, IClass
         Assert.Equal(0x1002, await ReadRegisterAsync(client, isAsync, address: 2));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ResponseThatTricklesIn_DoesNotKeepTheRequestAliveBeyondTheReadTimeout(bool isAsync, bool rtuOverTcp)
+    {
+        // Arrange: a well-formed response of 100 registers, one byte every 100 ms. Every byte
+        // arrives long before the read timeout of 1 s, the whole response takes more than 20 s.
+        using var peer = new ScriptedPeer(connection =>
+        {
+            var registers = Fc3Pdu(Enumerable.Repeat((ushort)0xAAAA, 100).ToArray());
+
+            var response = rtuOverTcp
+                ? RtuFrame(new byte[] { 0x01 }.Concat(registers).ToArray())
+                : TcpResponse(connection.ReceiveTcpRequest(), registers);
+
+            if (rtuOverTcp)
+                connection.Receive(RtuReadRequestLength);
+
+            foreach (var value in response)
+            {
+                connection.Send(value);
+                Thread.Sleep(100);
+            }
+
+            connection.ReceiveUntilClosed();
+        });
+
+        ModbusClient client;
+
+        if (rtuOverTcp)
+        {
+            var rtuOverTcpClient = new ModbusRtuOverTcpClient { ReadTimeout = 1000, WriteTimeout = 5000 };
+            rtuOverTcpClient.Connect(peer.Endpoint, ModbusEndianness.BigEndian);
+            client = rtuOverTcpClient;
+        }
+        else
+        {
+            var tcpClient = new ModbusTcpClient { ReadTimeout = 1000, WriteTimeout = 5000 };
+            Connect(tcpClient, peer.Endpoint, useTls: false);
+            client = tcpClient;
+        }
+
+        using var _ = (IDisposable)client;
+
+        // Act
+        var exception = await Catch(Run(
+            isAsync,
+            () => client.ReadHoldingRegisters<short>(1, 0, 100),
+            () => client.ReadHoldingRegistersAsync<short>(1, 0, 100)));
+
+        // Assert
+        Assert.True(exception is IOException or TimeoutException, $"Expected a timeout, but got {exception?.GetType().Name ?? "no exception"}: {exception?.Message}");
+        Assert.Equal(isAsync, exception is TimeoutException);
+        await AssertConnectionIsClosed(client, isAsync);
+    }
+
     #endregion
 
     #region Modbus RTU over TCP

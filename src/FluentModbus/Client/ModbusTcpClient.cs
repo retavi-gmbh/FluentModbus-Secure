@@ -48,7 +48,7 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
     public int ConnectTimeout { get; set; } = ModbusTcpClient.DefaultConnectTimeout;
 
     /// <summary>
-    /// Gets or sets the read timeout in milliseconds. Default is 5000 ms. Use <see cref="Timeout.Infinite"/> to wait for a response without a limit. The value is applied when the client connects; it is not applied to an externally managed <see cref="TcpClient"/>, whose own timeouts are used. A request that runs into the timeout closes the connection.
+    /// Gets or sets the read timeout in milliseconds. Default is 5000 ms. It limits the wait for the next part of a response and, checked whenever a part arrives, the time for the whole response. Use <see cref="Timeout.Infinite"/> to wait for a response without a limit. The value is applied when the client connects; it is not applied to an externally managed <see cref="TcpClient"/>, whose own timeouts are used. A request that runs into the timeout closes the connection.
     /// </summary>
     public int ReadTimeout { get; set; } = ModbusTcpClient.DefaultReadWriteTimeout;
 
@@ -320,10 +320,17 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
             var expectedLength = 7;
             frameLength = 0;
 
+            // The read timeout of the stream only limits the wait for the next piece of the
+            // response. A peer that sends a byte now and then must not keep the request alive
+            // much longer than that, so the same time also limits the whole response.
+            var responseTimeout = _networkStream.ReadTimeout;
+            var responseWatch = System.Diagnostics.Stopwatch.StartNew();
+
+            // ASYNC-ONLY: timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
+            // ASYNC-ONLY: timeoutCts.CancelAfter(responseTimeout);
+            // ASYNC-ONLY: 
             while (frameLength < expectedLength)
             {
-                // ASYNC-ONLY: timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
-                // ASYNC-ONLY: timeoutCts.CancelAfter(_networkStream.ReadTimeout);
                 var partialLength = _networkStream.Read(frameBuffer.Buffer, frameLength, expectedLength - frameLength);
 
                 /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
@@ -366,6 +373,9 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
 
                     expectedLength = 6 + bytesFollowing;
                 }
+
+                if (frameLength < expectedLength && responseTimeout != Timeout.Infinite && responseWatch.ElapsedMilliseconds > responseTimeout)
+                    throw new IOException(ModbusClientErrorMessage.ResponseTimeout, new TimeoutException(ModbusClientErrorMessage.ResponseTimeout));
             }
 
             // ASYNC-ONLY: // the time was up or the request was cancelled just when the response became complete: the stream is closed already
@@ -400,7 +410,7 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
         // ASYNC-ONLY:     if (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
         // ASYNC-ONLY:         throw new OperationCanceledException(ModbusClientErrorMessage.Cancelled, ex, cancellationToken);
         // ASYNC-ONLY: 
-        // ASYNC-ONLY:     if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        // ASYNC-ONLY:     if (!cancellationToken.IsCancellationRequested && (timeoutCts.IsCancellationRequested || ex.InnerException is TimeoutException))
         // ASYNC-ONLY:         throw new TimeoutException(timeoutMessage, ex);
         // ASYNC-ONLY: 
         // ASYNC-ONLY:     throw;

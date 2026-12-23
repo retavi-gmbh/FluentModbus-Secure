@@ -79,10 +79,17 @@ public partial class ModbusRtuOverTcpClient
             // wait for and process response
             frameLength = 0;
 
+            // The read timeout of the stream only limits the wait for the next piece of the
+            // response. A peer that sends a byte now and then must not keep the request alive
+            // much longer than that, so the same time also limits the whole response.
+            var responseTimeout = _networkStream.ReadTimeout;
+            var responseWatch = System.Diagnostics.Stopwatch.StartNew();
+
+            timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
+            timeoutCts.CancelAfter(responseTimeout);
+            
             while (true)
             {
-                timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
-                timeoutCts.CancelAfter(_networkStream.ReadTimeout);
                 var partialLength = await _networkStream.ReadAsync(frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength, cancellationToken).ConfigureAwait(false);
 
                 /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
@@ -106,6 +113,9 @@ public partial class ModbusRtuOverTcpClient
                 // more data would not turn it into one.
                 if (frameLength == MaxFrameLength)
                     throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
+
+                if (responseTimeout != Timeout.Infinite && responseWatch.ElapsedMilliseconds > responseTimeout)
+                    throw new IOException(ModbusClientErrorMessage.ResponseTimeout, new TimeoutException(ModbusClientErrorMessage.ResponseTimeout));
             }
 
             // the time was up or the request was cancelled just when the response became complete: the stream is closed already
@@ -140,7 +150,7 @@ public partial class ModbusRtuOverTcpClient
             if (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
                 throw new OperationCanceledException(ModbusClientErrorMessage.Cancelled, ex, cancellationToken);
         
-            if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            if (!cancellationToken.IsCancellationRequested && (timeoutCts.IsCancellationRequested || ex.InnerException is TimeoutException))
                 throw new TimeoutException(timeoutMessage, ex);
         
             throw;
