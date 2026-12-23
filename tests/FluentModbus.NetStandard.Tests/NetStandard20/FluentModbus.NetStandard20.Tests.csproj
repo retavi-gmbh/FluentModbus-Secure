@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Runs on net8.0, but against the netstandard2.0 build of the library: that is the build an
+       application on an older framework gets, and the main test project never loads it. -->
+  <PropertyGroup>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <TargetFramework>$(TargetFrameworkVersion)</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>FluentModbus.NetStandard.Tests</RootNamespace>
+    <DefineConstants>$(DefineConstants);LIBRARY_NETSTANDARD2_0</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\**\*.cs" LinkBase="Shared" />
+    <Compile Include="..\..\FluentModbus.Tests\Support\FakeSerialPort.cs" Link="Support\FakeSerialPort.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\FluentModbus\FluentModbus.csproj" SetTargetFramework="TargetFramework=netstandard2.0" />
+  </ItemGroup>
+
+</Project>

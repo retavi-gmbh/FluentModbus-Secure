@@ -30,6 +30,8 @@
   MyGet feed is gone.
 - CI runs the unit and the end-to-end tests in a job separate from the one that builds the
   package, GitHub Actions are pinned to commits, and jobs only get read access by default.
+- New test projects run against the netstandard2.0 and the netstandard2.1 build of the library,
+  which the main test project never loads.
 - Releases: only tags that start with `v` publish, the tagged commit must be on `dev` and the tag
   must name the version in `version.json`. The publish job runs in the environment `nuget`, takes
   its condition from the event instead of from a variable the build could overwrite, and pushes
@@ -113,6 +115,10 @@
   the address named in the peer's certificate (authority information access), for a peer that had
   not proven anything yet. Nothing is fetched anymore; peers have to send their intermediate
   certificates.
+- Modbus/TCP Security, netstandard2.1 build: client and server looked for the issuers of their
+  own certificate on the network (at the address the certificate names) during every handshake.
+  The certificate is now handed over the same way as in the net8.0 build, without that search,
+  on every runtime that offers it (.NET 5 and later).
 - Modbus/TCP Security: `RevocationMode.Online` together with `TrustedRootCertificates` never
   fetched a revocation list and rejected every certificate (observed with .NET 10 on Linux). It
   now works on net8.0 with self-signed roots in that collection; other combinations are refused

@@ -468,7 +468,16 @@ internal static class ModbusTls
             // the context also carries the intermediate certificates to send
             authOptions.ClientCertificateContext = SslStreamCertificateContext.Create(options.Certificate, options.IntermediateCertificates, offline: true);
 #else
-            authOptions.ClientCertificates = new X509CertificateCollection { options.Certificate };
+            // Given as a plain certificate, SslStream looks for its issuers on its own and fetches
+            // them from the address the certificate names.
+            var context = TryCreateOfflineCertificateContext(options.Certificate);
+            var contextProperty = typeof(SslClientAuthenticationOptions).GetProperty("ClientCertificateContext");
+
+            if (context is not null && contextProperty is not null)
+                contextProperty.SetValue(authOptions, context);
+
+            else
+                authOptions.ClientCertificates = new X509CertificateCollection { options.Certificate };
 #endif
         }
 
@@ -503,9 +512,33 @@ internal static class ModbusTls
 #if NET8_0_OR_GREATER
         return SslStreamCertificateContext.Create(options.Certificate, options.IntermediateCertificates, offline: true);
 #else
-        return null;
+        return TryCreateOfflineCertificateContext(options.Certificate);
 #endif
     }
+
+#if !NET8_0_OR_GREATER
+    /// <summary>
+    /// The certificate this side presents, prepared so that SslStream does not go looking for its
+    /// issuers on the network. The type is not part of netstandard2.1, but there on the runtimes
+    /// that have the feature (.NET 5 and later); elsewhere the result is <see langword="null"/>.
+    /// </summary>
+    private static object? TryCreateOfflineCertificateContext(X509Certificate2 certificate)
+    {
+        try
+        {
+            var create = typeof(SslStream).Assembly
+                .GetType("System.Net.Security.SslStreamCertificateContext")?
+                .GetMethod("Create", new[] { typeof(X509Certificate2), typeof(X509Certificate2Collection), typeof(bool) });
+
+            return create?.Invoke(null, new object?[] { certificate, null, true });
+        }
+        catch (Exception)
+        {
+            // The certificate is then passed the plain way, which reports what is wrong with it.
+            return null;
+        }
+    }
+#endif
 
     /// <summary>
     /// Wraps the accepted TCP client's stream in a server-side <see cref="SslStream"/>, performs the
@@ -545,7 +578,13 @@ internal static class ModbusTls
 #if NET8_0_OR_GREATER
         authOptions.ServerCertificateContext = (SslStreamCertificateContext)serverContext!;
 #else
-        authOptions.ServerCertificate = options.Certificate;
+        var contextProperty = typeof(SslServerAuthenticationOptions).GetProperty("ServerCertificateContext");
+
+        if (serverContext is not null && contextProperty is not null)
+            contextProperty.SetValue(authOptions, serverContext);
+
+        else
+            authOptions.ServerCertificate = options.Certificate;
 #endif
 
         ApplyCipherSuites(authOptions, options);

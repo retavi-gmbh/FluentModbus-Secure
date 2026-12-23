@@ -340,6 +340,61 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
         Assert.Equal(0, http.Requests);
     }
 
+    [Fact]
+    public void Client_DoesNotFetchTheIssuerOfItsOwnCertificate()
+    {
+        // Arrange: the client's certificate comes from an intermediate CA the application did
+        // not provide, and names an address for it
+        using var intermediate = TestPki.CreateIntermediateCa(_root);
+
+        var aiaEndpoint = EndpointSource.GetNext();
+        using var http = new HttpStub(aiaEndpoint, body: null);
+
+        var aia = new X509AuthorityInformationAccessExtension(Array.Empty<string>(), new[] { $"http://127.0.0.1:{aiaEndpoint.Port}/issuer.cer" });
+
+        using var certificate = TestPki.Issue(intermediate, new CertificateSpec
+        {
+            CommonName = "client-of-intermediate",
+            ExtendedKeyUsages = new[] { CertificateSpec.ClientAuth },
+            Role = "operator",
+            ExtraExtensions = new X509Extension[] { aia }
+        });
+
+        // Act: the server cannot build the chain, which is not the point here
+        IsServed(ServerOptions(), certificate);
+        Thread.Sleep(1500);
+
+        // Assert
+        Assert.Equal(0, http.Requests);
+    }
+
+    [Fact]
+    public void Server_DoesNotFetchTheIssuerOfItsOwnCertificate()
+    {
+        using var intermediate = TestPki.CreateIntermediateCa(_root);
+
+        var aiaEndpoint = EndpointSource.GetNext();
+        using var http = new HttpStub(aiaEndpoint, body: null);
+
+        var aia = new X509AuthorityInformationAccessExtension(Array.Empty<string>(), new[] { $"http://127.0.0.1:{aiaEndpoint.Port}/issuer.cer" });
+
+        using var certificate = TestPki.Issue(intermediate, new CertificateSpec
+        {
+            CommonName = "localhost",
+            ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth },
+            DnsNames = new[] { "localhost" },
+            ExtraExtensions = new X509Extension[] { aia }
+        });
+
+        var serverOptions = ServerOptions();
+        serverOptions.Certificate = certificate;
+
+        IsServed(serverOptions, _clientCertificate);
+        Thread.Sleep(1500);
+
+        Assert.Equal(0, http.Requests);
+    }
+
     // ----- online revocation -----
 
     private X509Certificate2 IssueWithCrlAddress(X509Certificate2 issuer, string name, IPEndPoint crlEndpoint)

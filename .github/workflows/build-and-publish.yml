@@ -101,6 +101,13 @@ jobs:
       - name: Unit tests
         run: dotnet test -c Release --no-build tests/FluentModbus.Tests/FluentModbus.Tests.csproj
 
+      # the builds an application on an older framework gets
+      - name: Tests against the netstandard2.0 build
+        run: dotnet test -c Release --no-build tests/FluentModbus.NetStandard.Tests/NetStandard20/FluentModbus.NetStandard20.Tests.csproj
+
+      - name: Tests against the netstandard2.1 build
+        run: dotnet test -c Release --no-build tests/FluentModbus.NetStandard.Tests/NetStandard21/FluentModbus.NetStandard21.Tests.csproj
+
       - name: End-to-end tests
         run: dotnet test -c Release --no-build tests/FluentModbus.E2E/FluentModbus.E2E.csproj
 
