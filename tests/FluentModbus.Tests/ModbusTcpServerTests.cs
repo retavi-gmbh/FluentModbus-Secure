@@ -15,7 +15,7 @@ public class ModbusTcpServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact]
-    public async void ServerWorksWithExternalTcpClient()
+    public async Task ServerWorksWithExternalTcpClient()
     {
         // Arrange
         var endpoint = EndpointSource.GetNext();
@@ -53,7 +53,7 @@ public class ModbusTcpServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact(Skip = "Test depends on machine power.")]
-    public async void ServerHandlesMultipleClients()
+    public async Task ServerHandlesMultipleClients()
     {
         // Arrange
         var endpoint = EndpointSource.GetNext();
@@ -101,7 +101,7 @@ public class ModbusTcpServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact]
-    public async void ServerHandlesRequestFire()
+    public async Task ServerHandlesRequestFire()
     {
         // Arrange
         var endpoint = EndpointSource.GetNext();
@@ -134,7 +134,7 @@ public class ModbusTcpServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact]
-    public async void ServerRespectsMaxClientConnectionLimit()
+    public async Task ServerRespectsMaxClientConnectionLimit()
     {
         // Arrange
         var endpoint = EndpointSource.GetNext();

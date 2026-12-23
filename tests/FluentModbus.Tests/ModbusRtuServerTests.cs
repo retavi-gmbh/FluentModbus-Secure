@@ -14,7 +14,7 @@ public class ModbusRtuServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact]
-    public async void ServerHandlesRequestFire()
+    public async Task ServerHandlesRequestFire()
     {
         // Arrange
         var serialPort = new FakeSerialPort();

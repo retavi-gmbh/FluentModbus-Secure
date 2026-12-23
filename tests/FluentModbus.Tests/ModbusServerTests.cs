@@ -125,7 +125,7 @@ public class ModbusServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact]
-    public async void TimeoutIsResetAfterRequest()
+    public async Task TimeoutIsResetAfterRequest()
     {
         // Arrange
         var endpoint = EndpointSource.GetNext();
@@ -169,7 +169,7 @@ public class ModbusServerTests : IClassFixture<XUnitFixture>
     [InlineData(ModbusFunctionCode.ReadInputRegisters, 1999, ModbusExceptionCode.OK)]
 
     [InlineData(ModbusFunctionCode.ReadCoils, 1999, ModbusExceptionCode.IllegalFunction)]
-    public async void RespectsRequestValidator(ModbusFunctionCode functionCode, ushort startingAddress, ModbusExceptionCode exceptionCode)
+    public async Task RespectsRequestValidator(ModbusFunctionCode functionCode, ushort startingAddress, ModbusExceptionCode exceptionCode)
     {
         // Arrange
         var endpoint = EndpointSource.GetNext();

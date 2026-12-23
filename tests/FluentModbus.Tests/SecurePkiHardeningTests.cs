@@ -77,7 +77,14 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
         using var server = logger is null ? new ModbusTcpServer() : new ModbusTcpServer(logger);
         server.StartSecure(endpoint, serverOptions);
 
-        return IsServed(endpoint, ClientOptions(certificate, intermediates));
+        var isServed = IsServed(endpoint, ClientOptions(certificate, intermediates));
+
+        // The client learns of the rejection before the server has written its log entry, and a
+        // server that stops does not log the handshakes it ends. Wait while the server runs.
+        if (!isServed)
+            logger?.WaitFor(ModbusSecurityEventIds.HandshakeFailed);
+
+        return isServed;
     }
 
     // a minimal HTTP server that counts requests and answers with the given body (or 404)
