@@ -65,6 +65,43 @@ public readonly struct RequestValidatorArgs
     /// DisplayName of the connection that is requesting the data.
     /// </summary>
     public string ConnectionName { get; init; }
+
+    /// <summary>
+    /// Whether the checked range is read or written. A read/write multiple registers request
+    /// (function code 23) is validated twice with the same function code: once for the range it
+    /// reads and once for the range it writes.
+    /// </summary>
+    public ModbusAccessType AccessType { get; init; }
+
+    /// <summary>
+    /// The role from the client certificate of a Modbus/TCP Security connection, or
+    /// <see langword="null"/> if the certificate carries no role or the connection is not secured.
+    /// </summary>
+    public string? Role { get; init; }
+
+    /// <summary>
+    /// The client certificate of a Modbus/TCP Security connection, or <see langword="null"/> if
+    /// the client presented none or the connection is not secured. The certificate belongs to the
+    /// connection and must not be disposed or kept beyond the call.
+    /// </summary>
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? ClientCertificate { get; init; }
+
+    /// <summary>
+    /// Whether the request arrived over a Modbus/TCP Security (TLS) connection.
+    /// </summary>
+    public bool IsSecureConnection { get; init; }
+}
+
+/// <summary>
+/// The kind of access a request needs to a range of registers or coils.
+/// </summary>
+public enum ModbusAccessType
+{
+    /// <summary>The range is read.</summary>
+    Read = 0,
+
+    /// <summary>The range is written.</summary>
+    Write = 1
 }
 
 /// <summary>

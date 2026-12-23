@@ -59,7 +59,7 @@ public partial class ModbusTcpServer
         Start(
             tcpClientProvider,
             leaveOpen,
-            (tcpClient, cancellationToken) => ModbusTls.UpgradeServerAsync(tcpClient, securityOptions, serverContext, cancellationToken),
+            (tcpClient, cancellationToken) => ModbusTls.UpgradeServerAsync(tcpClient, securityOptions, serverContext, Logger, cancellationToken),
             securityOptions.MaxPendingHandshakes,
             securityOptions.MaxPendingHandshakesPerAddress);
     }

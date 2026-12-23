@@ -218,7 +218,7 @@ public partial class ModbusTcpServer : ModbusServer
                                 Logger.LogInformation($"Connection {requestHandler.DisplayName} was closed due to an error");
 
                             else if (isExpired)
-                                Logger.LogInformation($"Connection {requestHandler.DisplayName} was closed because its secure session expired");
+                                Logger.LogInformation(ModbusSecurityEventIds.SessionExpired, "Connection {ConnectionName} was closed because its secure session expired", requestHandler.DisplayName);
 
                             else
                                 Logger.LogInformation($"Connection {requestHandler.DisplayName} timed out");
@@ -278,6 +278,16 @@ public partial class ModbusTcpServer : ModbusServer
 
             if (isRejected)
             {
+                if (isSecure && !token.IsCancellationRequested)
+                {
+                    Logger.LogWarning(
+                        ModbusSecurityEventIds.HandshakeRejected,
+                        "Connection from {RemoteAddress} closed before the TLS handshake: connection or handshake limit reached ({PendingHandshakes} handshakes in progress, {Connections} connections)",
+                        remoteAddress,
+                        _pendingConnectionCount,
+                        RequestHandlers.Count);
+                }
+
                 try { tcpClient.Close(); }
                 catch { /* ignore */ }
 
@@ -301,8 +311,17 @@ public partial class ModbusTcpServer : ModbusServer
         }
         catch (Exception ex)
         {
-            // e.g. a failed TLS handshake or a client that disconnected mid-handshake.
-            Logger.LogDebug(ex, "The client connection could not be established");
+            // e.g. a failed TLS handshake or a client that disconnected mid-handshake. A server
+            // that stops ends its handshakes itself; that is not worth an entry.
+            if (!token.IsCancellationRequested)
+            {
+                Logger.LogWarning(
+                    ModbusSecurityEventIds.HandshakeFailed,
+                    ex,
+                    "TLS handshake with {RemoteAddress} failed: {Reason}",
+                    remoteAddress,
+                    DescribeException(ex));
+            }
 
             try { tcpClient.Close(); }
             catch { /* ignore */ }
@@ -353,6 +372,17 @@ public partial class ModbusTcpServer : ModbusServer
             try { tcpClient.Close(); }
             catch { /* ignore */ }
         }
+    }
+
+    // the messages of the exception and its causes, in one line
+    private static string DescribeException(Exception exception)
+    {
+        var description = exception.Message;
+
+        for (var inner = exception.InnerException; inner is not null; inner = inner.InnerException)
+            description += " <- " + inner.Message;
+
+        return description.Replace('\r', ' ').Replace('\n', ' ');
     }
 
     // must be called while holding 'Lock'

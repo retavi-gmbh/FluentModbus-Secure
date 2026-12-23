@@ -9,6 +9,14 @@
   (`ValidateServerName`), opt-in deny-by-default authorization (`DenyByDefault`), and opt-in
   spec cipher-suite enforcement (`EnforceSpecCipherSuites`, net8.0/non-Windows).
 
+- `RequestValidatorArgs` carries the certificate role and the certificate of the client
+  (`Role`, `ClientCertificate`, `IsSecureConnection`), so that rights can be granted per role and
+  register, and `AccessType` (read or write), which tells the two validations of a read/write
+  multiple registers request (function code 23) apart.
+- Modbus/TCP Security, server: security-related log entries with fixed event identifiers
+  (`ModbusSecurityEventIds`): failed handshake, established connection with subject, thumbprint
+  and role, denied request, handshake limit reached, expired session.
+
 ### Security fixes
 - Server: FC 16 and FC 23 took the amount of data to write from the byte count field while the
   request validator and the bounds check looked at the quantity field. A request with a small

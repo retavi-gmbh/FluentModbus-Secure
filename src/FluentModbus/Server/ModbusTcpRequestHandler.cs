@@ -38,6 +38,9 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
 
     private readonly ILogger _logger;
 
+    // address and port, for log entries
+    private readonly string _remoteEndPoint;
+
     #endregion
 
     #region Constructors
@@ -59,7 +62,10 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         _sessionExpiresAtUtc = (session as ModbusSecureSession)?.ExpiresAtUtc;
 #endif
 
-        DisplayName = ((IPEndPoint)_tcpClient.Client.RemoteEndPoint).Address.ToString();
+        var remoteEndPoint = (IPEndPoint)_tcpClient.Client.RemoteEndPoint!;
+
+        _remoteEndPoint = remoteEndPoint.ToString();
+        DisplayName = remoteEndPoint.Address.ToString();
         CancellationToken.Register(() => _networkStream.Close());
 
         base.Start();
@@ -149,12 +155,43 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     }
 
 #if !NETSTANDARD2_0
+    protected override string? ClientRole => (_session as ModbusSecureSession)?.Role;
+
+    protected override System.Security.Cryptography.X509Certificates.X509Certificate2? ClientCertificate => (_session as ModbusSecureSession)?.ClientCertificate;
+
+    protected override bool IsSecureConnection => _session is ModbusSecureSession;
+
     protected override bool IsRequestAuthorized(byte rawFunctionCode)
     {
         // Only secure connections carry a session.
         if (_session is not ModbusSecureSession session)
             return true;
 
+        var isAuthorized = IsRequestAuthorized(session, rawFunctionCode);
+
+        if (!isAuthorized)
+        {
+            var suppressed = session.RegisterDenial();
+
+            if (suppressed >= 0)
+            {
+                _logger.LogWarning(
+                    ModbusSecurityEventIds.RequestDenied,
+                    "Request denied: function code {FunctionCode}, unit {UnitIdentifier}, client {RemoteEndPoint}, subject {Subject}, role {Role} ({SuppressedCount} further denials of this connection were not logged)",
+                    rawFunctionCode,
+                    UnitIdentifier,
+                    _remoteEndPoint,
+                    session.ClientCertificate?.Subject ?? "(no certificate)",
+                    session.Role ?? "(none)",
+                    suppressed);
+            }
+        }
+
+        return isAuthorized;
+    }
+
+    private bool IsRequestAuthorized(ModbusSecureSession session, byte rawFunctionCode)
+    {
         var options = session.Options;
 
         // The connection is closed shortly after the session has ended; until then no request

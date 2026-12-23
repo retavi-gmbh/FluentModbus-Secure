@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using Microsoft.Extensions.Logging;
 
 namespace FluentModbus;
 
@@ -245,7 +246,7 @@ internal static class ModbusTls
     /// mutual-TLS handshake, and extracts the client's certificate role into a
     /// <see cref="ModbusSecureSession"/>.
     /// </summary>
-    public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options, object? serverContext, CancellationToken cancellationToken)
+    public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options, object? serverContext, ILogger logger, CancellationToken cancellationToken)
     {
         var validationCallback = BuildValidationCallback(
             options.RemoteCertificateValidationCallback,
@@ -294,6 +295,20 @@ internal static class ModbusTls
                 throw new AuthenticationException("The Modbus role extension of the client certificate is malformed.");
 
             var session = new ModbusSecureSession(options, role, clientCertificate);
+
+            logger.LogInformation(
+                ModbusSecurityEventIds.ConnectionEstablished,
+                "Secure connection established: client {RemoteEndPoint}, subject {Subject}, thumbprint {Thumbprint}, role {Role}, {Protocol}, {CipherSuite}",
+                tcpClient.Client.RemoteEndPoint,
+                clientCertificate?.Subject ?? "(no certificate)",
+                clientCertificate?.Thumbprint ?? "-",
+                role ?? "(none)",
+                sslStream.SslProtocol,
+#if NET8_0_OR_GREATER
+                sslStream.NegotiatedCipherSuite);
+#else
+                sslStream.CipherAlgorithm);
+#endif
 
             return (sslStream, session);
         }

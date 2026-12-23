@@ -54,6 +54,15 @@ internal abstract class ModbusRequestHandler : IDisposable
     /// </summary>
     protected abstract int RequestEnd { get; }
 
+    /// <summary>The certificate role of the client; only secure TCP connections have one.</summary>
+    protected virtual string? ClientRole => null;
+
+    /// <summary>The certificate of the client; only secure TCP connections have one.</summary>
+    protected virtual System.Security.Cryptography.X509Certificates.X509Certificate2? ClientCertificate => null;
+
+    /// <summary>Whether the connection is secured by TLS.</summary>
+    protected virtual bool IsSecureConnection => false;
+
     /// <summary>Whether the request frame is longer than the protocol allows.</summary>
     protected virtual bool IsRequestOversized => false;
 
@@ -285,7 +294,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         FrameBuffer.Writer.Write((byte)exceptionCode);
     }
 
-    private bool CheckRegisterBounds(ModbusFunctionCode functionCode, ushort address, ushort maxStartingAddress, ushort quantityOfRegisters, ushort maxQuantityOfRegisters)
+    private bool CheckRegisterBounds(ModbusFunctionCode functionCode, ModbusAccessType accessType, ushort address, ushort maxStartingAddress, ushort quantityOfRegisters, ushort maxQuantityOfRegisters)
     {
         if (ModbusServer.RequestValidator is not null)
         {
@@ -295,7 +304,11 @@ internal abstract class ModbusRequestHandler : IDisposable
                 Address = address,
                 QuantityOfRegisters = quantityOfRegisters,
                 FunctionCode = functionCode,
-                ConnectionName = DisplayName
+                ConnectionName = DisplayName,
+                AccessType = accessType,
+                Role = ClientRole,
+                ClientCertificate = ClientCertificate,
+                IsSecureConnection = IsSecureConnection
             });
 
             if (result > ModbusExceptionCode.OK)
@@ -356,7 +369,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var startingAddress = FrameBuffer.Reader.ReadUInt16Reverse();
         var quantityOfRegisters = FrameBuffer.Reader.ReadUInt16Reverse();
 
-        if (CheckRegisterBounds(ModbusFunctionCode.ReadHoldingRegisters, startingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityOfRegisters, 0x7D))
+        if (CheckRegisterBounds(ModbusFunctionCode.ReadHoldingRegisters, ModbusAccessType.Read, startingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityOfRegisters, 0x7D))
         {
             FrameBuffer.Writer.Write((byte)ModbusFunctionCode.ReadHoldingRegisters);
             FrameBuffer.Writer.Write((byte)(quantityOfRegisters * 2));
@@ -379,7 +392,7 @@ internal abstract class ModbusRequestHandler : IDisposable
             return;
         }
 
-        if (CheckRegisterBounds(ModbusFunctionCode.WriteMultipleRegisters, startingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityOfRegisters, 0x7B))
+        if (CheckRegisterBounds(ModbusFunctionCode.WriteMultipleRegisters, ModbusAccessType.Write, startingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityOfRegisters, 0x7B))
         {
             var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
 
@@ -415,7 +428,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var startingAddress = FrameBuffer.Reader.ReadUInt16Reverse();
         var quantityOfCoils = FrameBuffer.Reader.ReadUInt16Reverse();
 
-        if (CheckRegisterBounds(ModbusFunctionCode.ReadCoils, startingAddress, ModbusServer.MaxCoilAddress, quantityOfCoils, 0x7D0))
+        if (CheckRegisterBounds(ModbusFunctionCode.ReadCoils, ModbusAccessType.Read, startingAddress, ModbusServer.MaxCoilAddress, quantityOfCoils, 0x7D0))
         {
             var byteCount = (byte)Math.Ceiling((double)quantityOfCoils / 8);
 
@@ -447,7 +460,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var startingAddress = FrameBuffer.Reader.ReadUInt16Reverse();
         var quantityOfInputs = FrameBuffer.Reader.ReadUInt16Reverse();
 
-        if (CheckRegisterBounds(ModbusFunctionCode.ReadDiscreteInputs, startingAddress, ModbusServer.MaxInputRegisterAddress, quantityOfInputs, 0x7D0))
+        if (CheckRegisterBounds(ModbusFunctionCode.ReadDiscreteInputs, ModbusAccessType.Read, startingAddress, ModbusServer.MaxDiscreteInputAddress, quantityOfInputs, 0x7D0))
         {
             var byteCount = (byte)Math.Ceiling((double)quantityOfInputs / 8);
 
@@ -479,7 +492,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var startingAddress = FrameBuffer.Reader.ReadUInt16Reverse();
         var quantityOfRegisters = FrameBuffer.Reader.ReadUInt16Reverse();
 
-        if (CheckRegisterBounds(ModbusFunctionCode.ReadInputRegisters, startingAddress, ModbusServer.MaxInputRegisterAddress, quantityOfRegisters, 0x7D))
+        if (CheckRegisterBounds(ModbusFunctionCode.ReadInputRegisters, ModbusAccessType.Read, startingAddress, ModbusServer.MaxInputRegisterAddress, quantityOfRegisters, 0x7D))
         {
             FrameBuffer.Writer.Write((byte)ModbusFunctionCode.ReadInputRegisters);
             FrameBuffer.Writer.Write((byte)(quantityOfRegisters * 2));
@@ -502,7 +515,7 @@ internal abstract class ModbusRequestHandler : IDisposable
             return;
         }
 
-        if (CheckRegisterBounds(ModbusFunctionCode.WriteMultipleCoils, startingAddress, ModbusServer.MaxCoilAddress, quantityOfOutputs, maxQuantityOfOutputs))
+        if (CheckRegisterBounds(ModbusFunctionCode.WriteMultipleCoils, ModbusAccessType.Write, startingAddress, ModbusServer.MaxCoilAddress, quantityOfOutputs, maxQuantityOfOutputs))
         {
             var newValues = FrameBuffer.Reader.ReadBytes(byteCount);
 
@@ -576,7 +589,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var outputAddress = FrameBuffer.Reader.ReadUInt16Reverse();
         var outputValue = FrameBuffer.Reader.ReadUInt16();
 
-        if (CheckRegisterBounds(ModbusFunctionCode.WriteSingleCoil, outputAddress, ModbusServer.MaxCoilAddress, 1, 1))
+        if (CheckRegisterBounds(ModbusFunctionCode.WriteSingleCoil, ModbusAccessType.Write, outputAddress, ModbusServer.MaxCoilAddress, 1, 1))
         {
             if (outputValue != 0x0000 && outputValue != 0x00FF)
             {
@@ -606,7 +619,7 @@ internal abstract class ModbusRequestHandler : IDisposable
         var registerAddress = FrameBuffer.Reader.ReadUInt16Reverse();
         var registerValue = FrameBuffer.Reader.ReadInt16();
 
-        if (CheckRegisterBounds(ModbusFunctionCode.WriteSingleRegister, registerAddress, ModbusServer.MaxHoldingRegisterAddress, 1, 1))
+        if (CheckRegisterBounds(ModbusFunctionCode.WriteSingleRegister, ModbusAccessType.Write, registerAddress, ModbusServer.MaxHoldingRegisterAddress, 1, 1))
         {
             var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
             var oldValue = holdingRegisters[registerAddress];
@@ -643,9 +656,9 @@ internal abstract class ModbusRequestHandler : IDisposable
             return;
         }
 
-        if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, readStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToRead, 0x7D))
+        if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, ModbusAccessType.Read, readStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToRead, 0x7D))
         {
-            if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, writeStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToWrite, 0x7B))
+            if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, ModbusAccessType.Write, writeStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToWrite, 0x7B))
             {
                 var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
 

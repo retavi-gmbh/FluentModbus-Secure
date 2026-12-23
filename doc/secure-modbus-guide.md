@@ -81,6 +81,42 @@ If the client is not allowed to do something, the call throws a `ModbusException
 - `ValidateServerName` (client) – require the server certificate name to match `TargetHost`, or the IP address you connect to (default: true).
 - `RemoteCertificateValidationCallback` – your own certificate check (replaces the built-in one).
 
+### Rights per register
+
+`Authorize` decides per function code. For rights per register use the `RequestValidator` of the
+server; on a secure connection it also receives the role and the certificate of the client:
+
+```csharp
+server.RequestValidator = args =>
+{
+    // everybody may read; "operator" may write everything; "tuner" only registers 100..109
+    if (args.AccessType == ModbusAccessType.Read || args.Role == "operator")
+        return ModbusExceptionCode.OK;
+
+    var inOwnRange = args.Address >= 100 && args.Address + args.QuantityOfRegisters <= 110;
+
+    return args.Role == "tuner" && inOwnRange
+        ? ModbusExceptionCode.OK
+        : ModbusExceptionCode.IllegalDataAddress;
+};
+```
+
+A read/write multiple registers request (function code 23) is validated twice, once with
+`AccessType.Read` for the range it reads and once with `AccessType.Write` for the range it writes.
+
+### Audit log
+
+The server logs through the `ILogger` passed to its constructor. Security-related entries carry
+fixed event identifiers (`ModbusSecurityEventIds`):
+
+| Id | Level | Meaning |
+|---|---|---|
+| 8020 | Warning | TLS handshake failed (no or unacceptable certificate, protocol error, timeout) |
+| 8021 | Information | Secure connection established: remote endpoint, subject, thumbprint, role, TLS version, cipher suite |
+| 8022 | Warning | Request denied by the authorization (at most one entry per connection every 10 seconds) |
+| 8023 | Warning | Connection closed before the handshake because a limit was reached |
+| 8024 | Information | Connection closed because the certificate expired or the session lifetime ended |
+
 ### What a certificate must contain
 
 - **Server certificate:** a subject alternative name with the host name or IP address the clients
@@ -170,6 +206,42 @@ Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 - `TargetHost` (Client) – Hostname für die TLS-Prüfung.
 - `ValidateServerName` (Client) – verlangen, dass der Name im Server-Zertifikat zu `TargetHost` passt, oder zur IP-Adresse, zu der verbunden wird (Standard: true).
 - `RemoteCertificateValidationCallback` – eigene Zertifikatsprüfung (ersetzt die eingebaute).
+
+### Rechte je Register
+
+`Authorize` entscheidet je Function Code. Für Rechte je Register dient der `RequestValidator` des
+Servers; bei einer gesicherten Verbindung erhält er auch die Rolle und das Zertifikat des Clients:
+
+```csharp
+server.RequestValidator = args =>
+{
+    // alle dürfen lesen; "operator" darf alles schreiben; "tuner" nur die Register 100..109
+    if (args.AccessType == ModbusAccessType.Read || args.Role == "operator")
+        return ModbusExceptionCode.OK;
+
+    var imEigenenBereich = args.Address >= 100 && args.Address + args.QuantityOfRegisters <= 110;
+
+    return args.Role == "tuner" && imEigenenBereich
+        ? ModbusExceptionCode.OK
+        : ModbusExceptionCode.IllegalDataAddress;
+};
+```
+
+Eine Anfrage „Read/Write Multiple Registers" (Function Code 23) wird zweimal geprüft: einmal mit
+`AccessType.Read` für den gelesenen und einmal mit `AccessType.Write` für den geschriebenen Bereich.
+
+### Audit-Log
+
+Der Server protokolliert über den `ILogger`, der seinem Konstruktor übergeben wird.
+Sicherheitsrelevante Einträge tragen feste Ereigniskennungen (`ModbusSecurityEventIds`):
+
+| Id | Level | Bedeutung |
+|---|---|---|
+| 8020 | Warning | TLS-Handshake fehlgeschlagen (kein oder unzulässiges Zertifikat, Protokollfehler, Zeitüberschreitung) |
+| 8021 | Information | Gesicherte Verbindung aufgebaut: Gegenstelle, Betreff, Fingerabdruck, Rolle, TLS-Version, Cipher-Suite |
+| 8022 | Warning | Anfrage von der Autorisierung abgelehnt (höchstens ein Eintrag je Verbindung alle 10 Sekunden) |
+| 8023 | Warning | Verbindung vor dem Handshake geschlossen, weil eine Grenze erreicht war |
+| 8024 | Information | Verbindung geschlossen, weil das Zertifikat abgelaufen oder die Sitzungsdauer erreicht ist |
 
 ### Was ein Zertifikat enthalten muss
 

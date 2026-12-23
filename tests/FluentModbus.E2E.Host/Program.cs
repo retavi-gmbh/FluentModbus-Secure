@@ -54,6 +54,23 @@ static int RunServer(HostOptions options)
         };
     }
 
+    // Optional rights per role and register, which needs the role in the validator: the role
+    // "reader" may write the given range ("100-109") only, every other role may write everywhere.
+    if (options.Has("reader-write-range"))
+    {
+        var range = options.Get("reader-write-range").Split('-').Select(part => int.Parse(part, CultureInfo.InvariantCulture)).ToArray();
+
+        server.RequestValidator = validatorArgs =>
+        {
+            if (validatorArgs.AccessType == ModbusAccessType.Read || validatorArgs.Role != "reader")
+                return ModbusExceptionCode.OK;
+
+            return validatorArgs.Address >= range[0] && validatorArgs.Address + validatorArgs.QuantityOfRegisters - 1 <= range[1]
+                ? ModbusExceptionCode.OK
+                : ModbusExceptionCode.IllegalDataAddress;
+        };
+    }
+
     var endpoint = new IPEndPoint(IPAddress.Loopback, options.GetInt("port"));
 
     if (options.Has("plain"))
@@ -121,6 +138,11 @@ static int RunServer(HostOptions options)
                     Console.WriteLine("OK");
                     break;
                 }
+
+                // what the library has logged so far, for assertions on the audit entries
+                case "log":
+                    Console.WriteLine("OK " + string.Join(" || ", StderrLogger.Entries));
+                    break;
 
                 case "connections":
                     Console.WriteLine("OK " + server.ConnectionCount.ToString(CultureInfo.InvariantCulture));
@@ -302,6 +324,8 @@ internal sealed class HostOptions
 
 internal sealed class StderrLogger : ILogger
 {
+    public static System.Collections.Concurrent.ConcurrentQueue<string> Entries { get; } = new();
+
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
     public bool IsEnabled(LogLevel logLevel) => true;
@@ -313,6 +337,9 @@ internal sealed class StderrLogger : ILogger
         if (exception is not null)
             message += " | " + exception.GetType().Name + ": " + exception.Message.Replace('\n', ' ');
 
-        Console.Error.WriteLine($"[{logLevel}] {message}");
+        var line = $"[{logLevel}] [{eventId.Id}] {message}";
+
+        Entries.Enqueue(line);
+        Console.Error.WriteLine(line);
     }
 }

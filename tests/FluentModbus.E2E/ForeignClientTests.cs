@@ -104,6 +104,56 @@ public class ForeignClientTests : IClassFixture<PkiFixture>
     }
 
     [SkippableFact]
+    public void RightsPerRoleAndRegister_AreEnforcedForAForeignClient()
+    {
+        E2EEnvironment.RequirePymodbus();
+
+        var port = E2EEnvironment.GetFreePort();
+
+        // "reader" may write registers 100..109, every other role everything
+        using var server = Programs.StartServer(_pki, port, "--reader-write-range", "100-109");
+
+        var reader = Programs.RunPymodbusClient(_pki, port, "reader",
+            "write:100:1",              // inside
+            "write:99:1",               // below
+            "writemulti:108:1,2",       // inside
+            "writemulti:109:1,2",       // one register beyond
+            "readwrite:0:2:105:5,6",    // reads outside, writes inside
+            "readwrite:105:2:0:5,6",    // reads inside, writes outside
+            "read:98:4");
+
+        // 2 = Illegal Data Address, from the application's validator
+        Assert.Equal(new[] { "READY", "OK", "MODBUS-ERR 2", "OK", "MODBUS-ERR 2", "OK 0,0", "MODBUS-ERR 2", "OK 0,0,1,0" }, reader);
+
+        var op = Programs.RunPymodbusClient(_pki, port, "operator", "write:99:7", "read:99:1");
+        Assert.Equal(new[] { "READY", "OK", "OK 7" }, op);
+    }
+
+    [SkippableFact]
+    public void AuditLog_NamesAcceptedAndRejectedClients()
+    {
+        E2EEnvironment.RequirePymodbus();
+
+        var port = E2EEnvironment.GetFreePort();
+        using var server = Programs.StartServer(_pki, port, "--authorize-roles");
+
+        Programs.RunPymodbusClient(_pki, port, "reader", "write:5:1", "write:6:1", "write:7:1");
+        Programs.RunPymodbusClient(_pki, port, "rogue", "read:10:1");
+
+        var log = server.Command("log");
+
+        // 8021: connection established, with the identity of the client
+        Assert.Matches(@"\[Information\] \[8021\] Secure connection established: client 127\.0\.0\.1:\d+, subject CN=reader-client, thumbprint [0-9A-F]{40}, role reader", log);
+
+        // 8022: request denied, once for the three denied writes of the connection
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(log, @"\[Warning\] \[8022\] Request denied: function code 6, unit 1, client 127\.0\.0\.1:\d+, subject CN=reader-client, role reader"));
+
+        // 8020: the client of the unknown CA never got a connection
+        Assert.Matches(@"\[Warning\] \[8020\] TLS handshake with 127\.0\.0\.1 failed", log);
+        Assert.DoesNotContain("rogue-client", log);
+    }
+
+    [SkippableFact]
     public void TwoLevelPki_ForeignClientSendsItsChain()
     {
         E2EEnvironment.RequirePymodbus();
