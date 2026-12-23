@@ -81,6 +81,55 @@ public abstract partial class ModbusClient
         }
     }
 
+    // Called before a response is rejected because it does not match the request. A client whose
+    // connection cannot be used any longer after such a response closes it here.
+    private protected virtual void OnResponseRejected()
+    {
+        //
+    }
+
+    private void RejectResponse(string message)
+    {
+        OnResponseRejected();
+
+        throw new ModbusException(message);
+    }
+
+    // The response to a read request consists of the function code, the byte count and exactly
+    // the data that was requested.
+    private void ValidateReadResponse(ReadOnlySpan<byte> response, int expectedByteCount)
+    {
+        if (response.Length < 2)
+            RejectResponse(ModbusClientErrorMessage.InvalidReadResponseLength);
+
+        if (response[1] != expectedByteCount || response.Length - 2 != expectedByteCount)
+            RejectResponse(string.Format(ModbusClientErrorMessage.InvalidReadResponse, expectedByteCount, response[1], response.Length - 2));
+    }
+
+    private void ValidateReadResponse(Memory<byte> response, int expectedByteCount)
+    {
+        ValidateReadResponse(response.Span, expectedByteCount);
+    }
+
+    // The response to a write request consists of the function code and an echo of the request:
+    // the address and the value (single write) or the quantity (multiple write).
+    private void ValidateWriteResponse(ReadOnlySpan<byte> response, byte unitIdentifier, ushort address, ushort valueOrQuantity)
+    {
+        // a broadcast on a serial line is not answered
+        if (unitIdentifier == 0 && response.Length == 0)
+            return;
+
+        if (response.Length != 5 ||
+            response[1] != (byte)(address >> 8) || response[2] != (byte)address ||
+            response[3] != (byte)(valueOrQuantity >> 8) || response[4] != (byte)valueOrQuantity)
+            RejectResponse(ModbusClientErrorMessage.InvalidWriteResponse);
+    }
+
+    private void ValidateWriteResponse(Memory<byte> response, byte unitIdentifier, ushort address, ushort valueOrQuantity)
+    {
+        ValidateWriteResponse(response.Span, unitIdentifier, address, valueOrQuantity);
+    }
+
     private ushort ConvertSize<T>(ushort count)
     {
         var size = typeof(T) == typeof(bool) ? 1 : Marshal.SizeOf<T>();
@@ -160,8 +209,7 @@ public abstract partial class ModbusClient
             }
         });
 
-        if (buffer.Length < quantity * 2 + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: quantity * 2);
 
         return buffer.Slice(2);
     }
@@ -197,7 +245,7 @@ public abstract partial class ModbusClient
 
         var quantity = dataset.Length / 2;
 
-        TransceiveFrame(unitIdentifier, ModbusFunctionCode.WriteMultipleRegisters, writer =>
+        var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.WriteMultipleRegisters, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteMultipleRegisters);            // 07     Function Code
 
@@ -217,6 +265,8 @@ public abstract partial class ModbusClient
 
             writer.Write(dataset, 0, dataset.Length);
         });
+
+        ValidateWriteResponse(buffer, unitIdentifier, startingAddress, (ushort)quantity);
     }
 
     // class 1
@@ -249,8 +299,7 @@ public abstract partial class ModbusClient
             }
         });
 
-        if (buffer.Length < (byte)Math.Ceiling((double)quantity_converted / 8) + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: (quantity_converted + 7) / 8);
 
         return buffer.Slice(2);
     }
@@ -283,8 +332,7 @@ public abstract partial class ModbusClient
             }
         });
 
-        if (buffer.Length < (byte)Math.Ceiling((double)quantity_converted / 8) + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: (quantity_converted + 7) / 8);
 
         return buffer.Slice(2);
     }
@@ -335,8 +383,7 @@ public abstract partial class ModbusClient
             }
         });
 
-        if (buffer.Length < quantity * 2 + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: quantity * 2);
 
         return buffer.Slice(2);
     }
@@ -352,7 +399,7 @@ public abstract partial class ModbusClient
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
         var registerAddress_converted = ConvertUshort(registerAddress);
 
-        TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.WriteSingleCoil, writer =>
+        var buffer = TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.WriteSingleCoil, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteSingleCoil);                   // 07     Function Code
 
@@ -367,6 +414,8 @@ public abstract partial class ModbusClient
                 writer.Write((ushort)(value ? 0xFF00 : 0x0000));                      // 10-11  Value
             }
         });
+
+        ValidateWriteResponse(buffer, unitIdentifier_converted, registerAddress_converted, (ushort)(value ? 0xFF00 : 0x0000));
     }
 
     /// <summary>
@@ -414,7 +463,7 @@ public abstract partial class ModbusClient
         if (value.Length != 2)
             throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeEqualToTwo);
 
-        TransceiveFrame(unitIdentifier, ModbusFunctionCode.WriteSingleRegister, writer =>
+        var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.WriteSingleRegister, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteSingleRegister);               // 07     Function Code
 
@@ -425,6 +474,8 @@ public abstract partial class ModbusClient
 
             writer.Write(value);                                                      // 10-11  Value
         });
+
+        ValidateWriteResponse(buffer, unitIdentifier, registerAddress, (ushort)((value[0] << 8) | value[1]));
     }
 
     // class 2
@@ -446,7 +497,7 @@ public abstract partial class ModbusClient
         new BitArray(values)
             .CopyTo(convertedData, 0);
 
-        TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.WriteMultipleCoils, writer =>
+        var buffer = TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.WriteMultipleCoils, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteMultipleCoils);                  // 07     Function Code
 
@@ -466,6 +517,8 @@ public abstract partial class ModbusClient
 
             writer.Write(convertedData);
         });
+
+        ValidateWriteResponse(buffer, unitIdentifier_converted, startingAddress_converted, (ushort)quantityOfOutputs);
     }
 
     /// <summary>
@@ -566,8 +619,7 @@ public abstract partial class ModbusClient
             writer.Write(dataset, 0, dataset.Length);
         });
 
-        if (buffer.Length < readQuantity * 2 + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: readQuantity * 2);
 
         return buffer.Slice(2);
     }

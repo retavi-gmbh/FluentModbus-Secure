@@ -10,6 +10,9 @@ public partial class ModbusRtuClient
     {
         // WARNING: IF YOU EDIT THIS METHOD, REFLECT ALL CHANGES ALSO IN TransceiveFrameAsync!
 
+        if (!IsConnected)
+            throw new InvalidOperationException(ModbusClientErrorMessage.NotConnected);
+
         // build request
         if (!(0 <= unitIdentifier && unitIdentifier <= 247))
             throw new ModbusException(ErrorMessage.ModbusClient_InvalidUnitIdentifier);
@@ -42,6 +45,12 @@ public partial class ModbusRtuClient
         _frameBuffer.Writer.Write(crc);
         frameLength = (int)_frameBuffer.Writer.BaseStream.Position;
 
+        // What is in the input buffer now was received before this request is sent: a response
+        // that came too late, or noise. An RTU frame has no transaction identifier, so it could
+        // not be told from the answer to this request. (Only possible for a port the client has
+        // opened itself; IModbusRtuSerialPort has no such operation.)
+        _internalSerialPort?.DiscardInBuffer();
+
         // send request
         await _serialPort!.Value.Value.WriteAsync(_frameBuffer.Buffer, 0, frameLength, cancellationToken).ConfigureAwait(false);
 
@@ -51,34 +60,39 @@ public partial class ModbusRtuClient
 
         // wait for and process response
         frameLength = 0;
-        _frameBuffer.Reader.BaseStream.Seek(0, SeekOrigin.Begin);
 
         while (true)
         {
-            frameLength += await _serialPort!.Value.Value.ReadAsync(_frameBuffer.Buffer, frameLength, _frameBuffer.Buffer.Length - frameLength, cancellationToken).ConfigureAwait(false);
+            frameLength += await _serialPort!.Value.Value.ReadAsync(_frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength, cancellationToken).ConfigureAwait(false);
+
+            // a port that reports more than it was asked for
+            if (frameLength > MaxFrameLength)
+                throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
 
             if (ModbusUtils.DetectResponseFrame(unitIdentifier, _frameBuffer.Buffer.AsMemory()[..frameLength]))
-            {
                 break;
-            }
-            
-            else
-            {
-                // reset length because one or more chunks of data were received and written to
-                // the buffer, but no valid Modbus frame could be detected and now the buffer is full
-                if (frameLength == _frameBuffer.Buffer.Length)
-                    frameLength = 0;
-            }
+
+            // No frame is longer than this. What has been received is not a response, and
+            // more data would not turn it into one.
+            if (frameLength == MaxFrameLength)
+                throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
         }
 
-        _ = _frameBuffer.Reader.ReadByte();
-        var rawFunctionCode = _frameBuffer.Reader.ReadByte();
+        var rawFunctionCode = _frameBuffer.Buffer[1];                                   // 01     Function Code
 
         if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
+        {
+            // unit identifier, function code, exception code and CRC, nothing else
+            if (frameLength != 5)
+                throw new ModbusException(ModbusClientErrorMessage.InvalidExceptionResponseLength);
+
             ProcessError(functionCode, (ModbusExceptionCode)_frameBuffer.Buffer[2]);
+        }
 
         else if (rawFunctionCode != (byte)functionCode)
+        {
             throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
+        }
 
         return _frameBuffer.Buffer.AsMemory(1, frameLength - 3);
     }    

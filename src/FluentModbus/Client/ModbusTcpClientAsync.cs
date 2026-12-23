@@ -10,115 +10,159 @@ public partial class ModbusTcpClient
     {
         // WARNING: IF YOU EDIT THIS METHOD, REFLECT ALL CHANGES ALSO IN TransceiveFrameAsync!
 
-        ushort bytesFollowing = 0;
+        if (!IsConnected)
+            throw new InvalidOperationException(ModbusClientErrorMessage.NotConnected);
 
+        cancellationToken.ThrowIfCancellationRequested();
+        
         var frameBuffer = _frameBuffer;
         var writer = _frameBuffer.Writer;
-        var reader = _frameBuffer.Reader;
 
         // build request
         writer.Seek(7, SeekOrigin.Begin);
         extendFrame(writer);
         var frameLength = (int)writer.BaseStream.Position;
+        var transactionIdentifier = GetTransactionIdentifier();
 
         writer.Seek(0, SeekOrigin.Begin);
 
         if (BitConverter.IsLittleEndian)
         {
-            writer.WriteReverse(GetTransactionIdentifier());                // 00-01  Transaction Identifier
+            writer.WriteReverse(transactionIdentifier);                     // 00-01  Transaction Identifier
             writer.WriteReverse((ushort)0);                                 // 02-03  Protocol Identifier
             writer.WriteReverse((ushort)(frameLength - 6));                 // 04-05  Length
         }
 
         else
         {
-            writer.Write(GetTransactionIdentifier());                       // 00-01  Transaction Identifier
+            writer.Write(transactionIdentifier);                            // 00-01  Transaction Identifier
             writer.Write((ushort)0);                                        // 02-03  Protocol Identifier
             writer.Write((ushort)(frameLength - 6));                        // 04-05  Length
         }
         
         writer.Write(unitIdentifier);                                       // 06     Unit Identifier
 
-        // send request
-        await _networkStream.WriteAsync(frameBuffer.Buffer, 0, frameLength, cancellationToken).ConfigureAwait(false);
+        var isExceptionResponse = false;
 
-        // wait for and process response
-        frameLength = 0;
-        var isParsed = false;
-        reader.BaseStream.Seek(0, SeekOrigin.Begin);
-
-        while (true)
+        // The asynchronous operations of the stream do not observe its timeouts. This is why
+        // the stream is closed when the time is up or when the caller cancels the request.
+        // https://stackoverflow.com/a/62162138
+        // https://github.com/Apollo3zehn/FluentModbus/blob/181586d88cbbef3b2b3e6ace7b29099e04b30627/src/FluentModbus/ModbusRtuSerialPort.cs#L54
+        var timeoutMessage = ModbusClientErrorMessage.WriteTimeout;
+        
+        using var timeoutCts = new CancellationTokenSource();
+        using var timeoutRegistration = timeoutCts.Token.Register(_networkStream.Close);
+        using var cancellationRegistration = cancellationToken.Register(timeoutCts.Cancel);
+        
+        // From the first byte sent until a complete and matching response has been received, a
+        // failure leaves the stream in an unknown state: a response that arrives late or was read
+        // in part would be taken as the answer to the next request. This is why every failure in
+        // here closes the connection. A Modbus exception response is not such a failure.
+        try
         {
-            int partialLength;
+            // send request
+            timeoutCts.CancelAfter(_networkStream.WriteTimeout);
+            await _networkStream.WriteAsync(frameBuffer.Buffer, 0, frameLength, cancellationToken).ConfigureAwait(false);
 
-            using var timeoutCts = new CancellationTokenSource(_networkStream.ReadTimeout);
-            
-            // https://stackoverflow.com/a/62162138
-            // https://github.com/Apollo3zehn/FluentModbus/blob/181586d88cbbef3b2b3e6ace7b29099e04b30627/src/FluentModbus/ModbusRtuSerialPort.cs#L54
-            using (timeoutCts.Token.Register(_networkStream.Close))
-            using (cancellationToken.Register(timeoutCts.Cancel))
+            // wait for the response: first the MBAP header, then what its length field announces
+            // (never more, so that the response cannot exceed the frame buffer)
+            var expectedLength = 7;
+            frameLength = 0;
+
+            while (frameLength < expectedLength)
             {
-                try
-                {
-                        partialLength = await _networkStream.ReadAsync(frameBuffer.Buffer, frameLength, frameBuffer.Buffer.Length - frameLength, cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-                {
-                    throw new TimeoutException("The asynchronous read operation timed out.");
-                }
-                catch (IOException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                {
-                    throw new TimeoutException("The asynchronous read operation timed out.");
-                }
-            }
+                timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
+                timeoutCts.CancelAfter(_networkStream.ReadTimeout);
+                var partialLength = await _networkStream.ReadAsync(frameBuffer.Buffer, frameLength, expectedLength - frameLength, cancellationToken).ConfigureAwait(false);
 
-            /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
-                * Implementations of this method read a maximum of count bytes from the current stream and store 
-                * them in buffer beginning at offset. The current position within the stream is advanced by the 
-                * number of bytes read; however, if an exception occurs, the current position within the stream 
-                * remains unchanged. Implementations return the number of bytes read. The implementation will block 
-                * until at least one byte of data can be read, in the event that no data is available. Read returns
-                * 0 only when there is no more data in the stream and no more is expected (such as a closed socket or end of file).
-                * An implementation is free to return fewer bytes than requested even if the end of the stream has not been reached.
-                */
-            if (partialLength == 0)
-                throw new InvalidOperationException(ErrorMessage.ModbusClient_TcpConnectionClosedUnexpectedly);
+                /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
+                    * Implementations of this method read a maximum of count bytes from the current stream and store 
+                    * them in buffer beginning at offset. The current position within the stream is advanced by the 
+                    * number of bytes read; however, if an exception occurs, the current position within the stream 
+                    * remains unchanged. Implementations return the number of bytes read. The implementation will block 
+                    * until at least one byte of data can be read, in the event that no data is available. Read returns
+                    * 0 only when there is no more data in the stream and no more is expected (such as a closed socket or end of file).
+                    * An implementation is free to return fewer bytes than requested even if the end of the stream has not been reached.
+                    */
+                if (partialLength == 0)
+                    throw new InvalidOperationException(ErrorMessage.ModbusClient_TcpConnectionClosedUnexpectedly);
 
-            frameLength += partialLength;
+                frameLength += partialLength;
 
-            if (frameLength >= 7)
-            {
-                if (!isParsed) // read MBAP header only once
+                // the MBAP header is complete (this is true only once, because every read adds at least one byte)
+                if (frameLength == 7)
                 {
-                    // read MBAP header
-                    _ = reader.ReadUInt16Reverse();                                     // 00-01  Transaction Identifier
-                    var protocolIdentifier = reader.ReadUInt16Reverse();                // 02-03  Protocol Identifier               
-                    bytesFollowing = reader.ReadUInt16Reverse();                        // 04-05  Length
-                    _ = reader.ReadByte();                                              // 06     Unit Identifier
+                    var header = frameBuffer.Buffer;
+
+                    var responseTransactionIdentifier = (ushort)((header[0] << 8) | header[1]);     // 00-01  Transaction Identifier
+                    var protocolIdentifier = (ushort)((header[2] << 8) | header[3]);                // 02-03  Protocol Identifier
+                    var bytesFollowing = (header[4] << 8) | header[5];                              // 04-05  Length
+                    var responseUnitIdentifier = header[6];                                         // 06     Unit Identifier
 
                     if (protocolIdentifier != 0)
                         throw new ModbusException(ErrorMessage.ModbusClient_InvalidProtocolIdentifier);
 
-                    isParsed = true;
-                }
+                    // a response to another request, for example one that arrives late
+                    if (responseTransactionIdentifier != transactionIdentifier)
+                        throw new ModbusException(ModbusClientErrorMessage.InvalidTransactionIdentifier);
 
-                // full frame received
-                if (frameLength - 6 >= bytesFollowing)
-                    break;
+                    if (responseUnitIdentifier != unitIdentifier)
+                        throw new ModbusException(ModbusClientErrorMessage.InvalidResponseUnitIdentifier);
+
+                    // the unit identifier and a PDU of 1 to 253 bytes follow
+                    if (bytesFollowing < 2 || bytesFollowing > 254)
+                        throw new ModbusException(ModbusClientErrorMessage.InvalidLengthField);
+
+                    expectedLength = 6 + bytesFollowing;
+                }
+            }
+
+            // the time was up or the request was cancelled just when the response became complete: the stream is closed already
+            timeoutCts.CancelAfter(Timeout.Infinite);
+            cancellationToken.ThrowIfCancellationRequested();
+            
+            if (timeoutCts.IsCancellationRequested)
+                throw new TimeoutException(timeoutMessage);
+            
+            var rawFunctionCode = frameBuffer.Buffer[7];                                            // 07     Function Code
+
+            if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
+            {
+                // the function code and the exception code, nothing else
+                if (frameLength != 9)
+                    throw new ModbusException(ModbusClientErrorMessage.InvalidExceptionResponseLength);
+
+                isExceptionResponse = true;
+            }
+
+            else if (rawFunctionCode != (byte)functionCode)
+            {
+                throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
             }
         }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            CloseAfterFailure();
+        
+            // A pending operation ends because the stream is closed under it. The exception
+            // then tells less than the reason for which the stream was closed.
+            if (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+                throw new OperationCanceledException(ModbusClientErrorMessage.Cancelled, ex, cancellationToken);
+        
+            if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                throw new TimeoutException(timeoutMessage, ex);
+        
+            throw;
+        }
+        catch
+        {
+            CloseAfterFailure();
 
-        var rawFunctionCode = reader.ReadByte();
+            throw;
+        }
 
-        if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
+        if (isExceptionResponse)
             ProcessError(functionCode, (ModbusExceptionCode)frameBuffer.Buffer[8]);
-
-        else if (rawFunctionCode != (byte)functionCode)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
 
         return frameBuffer.Buffer.AsMemory(7, frameLength - 7);
     }    

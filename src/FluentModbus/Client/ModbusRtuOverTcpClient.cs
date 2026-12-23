@@ -12,6 +12,8 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
     #region Fields
 
     private (TcpClient Value, bool IsInternal)? _tcpClient;
+
+    // null while the client is not connected
     private NetworkStream _networkStream = default!;
     private ModbusFrameBuffer _frameBuffer = default!;
 
@@ -32,9 +34,9 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
     #region Properties
 
     /// <summary>
-    /// Gets the connection status of the underlying TCP client.
+    /// Gets the connection status of the underlying TCP client. It is <see langword="false"/> before the client is connected, after <see cref="Disconnect"/> and after a request has failed in a way that made the client close the connection.
     /// </summary>
-    public override bool IsConnected => _tcpClient?.Value.Connected ?? false;
+    public override bool IsConnected => _networkStream is not null && (_tcpClient?.Value.Connected ?? false);
     
     /// <summary>
     /// Gets or sets the connect timeout in milliseconds. Default is 1000 ms.
@@ -42,16 +44,19 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
     public int ConnectTimeout { get; set; } = ModbusTcpClient.DefaultConnectTimeout;
 
     /// <summary>
-    /// Gets or sets the read timeout in milliseconds. Default is <see cref="Timeout.Infinite"/>.
+    /// Gets or sets the read timeout in milliseconds. Default is 5000 ms. Use <see cref="Timeout.Infinite"/> to wait for a response without a limit. The value is applied when the client connects; it is not applied to an externally managed <see cref="TcpClient"/>, whose own timeouts are used. A request that runs into the timeout closes the connection.
     /// </summary>
-    public int ReadTimeout { get; set; } = Timeout.Infinite;
+    public int ReadTimeout { get; set; } = ModbusTcpClient.DefaultReadWriteTimeout;
 
     /// <summary>
-    /// Gets or sets the write timeout in milliseconds. Default is <see cref="Timeout.Infinite"/>.
+    /// Gets or sets the write timeout in milliseconds. Default is 5000 ms. Use <see cref="Timeout.Infinite"/> to wait without a limit. The value is applied when the client connects; it is not applied to an externally managed <see cref="TcpClient"/>, whose own timeouts are used. A request that runs into the timeout closes the connection.
     /// </summary>
-    public int WriteTimeout { get; set; } = Timeout.Infinite;
+    public int WriteTimeout { get; set; } = ModbusTcpClient.DefaultReadWriteTimeout;
 
     internal static int DefaultConnectTimeout { get; set; } = (int)TimeSpan.FromSeconds(1).TotalMilliseconds;
+
+    // unit identifier, PDU of up to 253 bytes and CRC
+    private const int MaxFrameLength = 256;
 
     #endregion
 
@@ -141,7 +146,7 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
     }
 
     /// <summary>
-    /// Initialize the Modbus TCP client with an externally managed <see cref="TcpClient"/>.
+    /// Initialize the Modbus TCP client with an externally managed <see cref="TcpClient"/>. If a request fails in a way that leaves the state of the connection unknown (timeout, I/O error, malformed or unexpected response), its connection is closed, too.
     /// </summary>
     /// <param name="tcpClient">The externally managed <see cref="TcpClient"/>.</param>
     /// <param name="endianness">Specifies the endianness of the data exchanged with the Modbus server.</param>
@@ -152,33 +157,45 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
 
     private void Initialize(TcpClient tcpClient, IPEndPoint? remoteEndpoint, ModbusEndianness endianness)
     {
+        // end the previous connection
+        Disconnect();
+
         base.SwapBytes = BitConverter.IsLittleEndian && endianness == ModbusEndianness.BigEndian || 
                         !BitConverter.IsLittleEndian && endianness == ModbusEndianness.LittleEndian;
-
-        _frameBuffer = new ModbusFrameBuffer(size: 260);
-
-        if (_tcpClient.HasValue && _tcpClient.Value.IsInternal)
-            _tcpClient.Value.Value.Close();
 
         var isInternal = remoteEndpoint is not null;
         _tcpClient = (tcpClient, isInternal);
 
-        if (remoteEndpoint is not null && !tcpClient.ConnectAsync(remoteEndpoint.Address, remoteEndpoint.Port).Wait(ConnectTimeout))
-            throw new Exception(ErrorMessage.ModbusClient_TcpConnectTimeout);
-
-        // Why no method signature with NetworkStream only and then set the timeouts 
-        // in the Connect method like for the RTU client?
-        //
-        // "If a NetworkStream was associated with a TcpClient, the Close method will
-        //  close the TCP connection, but not dispose of the associated TcpClient."
-        // -> https://docs.microsoft.com/en-us/dotnet/api/system.net.sockets.networkstream.close?view=net-6.0
-
-        _networkStream = tcpClient.GetStream();
-
-        if (isInternal)
+        try
         {
-            _networkStream.ReadTimeout = ReadTimeout;
-            _networkStream.WriteTimeout = WriteTimeout;
+            if (remoteEndpoint is not null && !tcpClient.ConnectAsync(remoteEndpoint.Address, remoteEndpoint.Port).Wait(ConnectTimeout))
+                throw new Exception(ErrorMessage.ModbusClient_TcpConnectTimeout);
+
+            // Why no method signature with NetworkStream only and then set the timeouts 
+            // in the Connect method like for the RTU client?
+            //
+            // "If a NetworkStream was associated with a TcpClient, the Close method will
+            //  close the TCP connection, but not dispose of the associated TcpClient."
+            // -> https://docs.microsoft.com/en-us/dotnet/api/system.net.sockets.networkstream.close?view=net-6.0
+
+            var networkStream = tcpClient.GetStream();
+
+            if (isInternal)
+            {
+                networkStream.ReadTimeout = ReadTimeout;
+                networkStream.WriteTimeout = WriteTimeout;
+            }
+
+            _frameBuffer = new ModbusFrameBuffer(size: 260);
+            _networkStream = networkStream;
+        }
+        catch
+        {
+            // A connection that could not be established completely (connect timeout, invalid
+            // timeout value) must not be used: the client stays disconnected.
+            Disconnect();
+
+            throw;
         }
     }
 
@@ -187,6 +204,8 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
     /// </summary>
     public void Disconnect()
     {
+        _networkStream = default!;
+
         if (_tcpClient.HasValue && _tcpClient.Value.IsInternal)
             _tcpClient.Value.Value.Close();
             
@@ -197,14 +216,35 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
             _tcpClient = null;
     }
 
+    // After a failure in the middle of a transaction nobody knows what the next bytes on the
+    // stream belong to. An RTU frame has no transaction identifier, so a response that arrives
+    // late cannot be told from the answer to the next request. The connection is therefore
+    // closed, also that of an externally managed TcpClient.
+    private void CloseAfterFailure()
+    {
+        try { _networkStream?.Dispose(); }
+        catch { /* the connection is already broken */ }
+
+        Disconnect();
+    }
+
+    private protected override void OnResponseRejected()
+    {
+        CloseAfterFailure();
+    }
+
     ///<inheritdoc/>
     protected override Span<byte> TransceiveFrame(byte unitIdentifier, ModbusFunctionCode functionCode, Action<ExtendedBinaryWriter> extendFrame)
     {
         // WARNING: IF YOU EDIT THIS METHOD, REFLECT ALL CHANGES ALSO IN TransceiveFrameAsync!
 
+        if (!IsConnected)
+            throw new InvalidOperationException(ModbusClientErrorMessage.NotConnected);
+
+        // ASYNC-ONLY: cancellationToken.ThrowIfCancellationRequested();
+        // ASYNC-ONLY: 
         var frameBuffer = _frameBuffer;
         var writer = _frameBuffer.Writer;
-        var reader = _frameBuffer.Reader;
 
         // build request
         if (!(0 <= unitIdentifier && unitIdentifier <= 247))
@@ -238,77 +278,112 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
         writer.Write(crc);
         frameLength = (int)writer.BaseStream.Position;
 
-        // send request
-        _networkStream.Write(frameBuffer.Buffer, 0, frameLength);
+        var isExceptionResponse = false;
 
-        // special case: broadcast (only for write commands)
-        if (unitIdentifier == 0)
-            return _frameBuffer.Buffer.AsSpan(0, 0);
-
-        // wait for and process response
-        frameLength = 0;
-        reader.BaseStream.Seek(0, SeekOrigin.Begin);
-
-        while (true)
+        // ASYNC-ONLY: // The asynchronous operations of the stream do not observe its timeouts. This is why
+        // ASYNC-ONLY: // the stream is closed when the time is up or when the caller cancels the request.
+        // ASYNC-ONLY: // https://stackoverflow.com/a/62162138
+        // ASYNC-ONLY: // https://github.com/Apollo3zehn/FluentModbus/blob/181586d88cbbef3b2b3e6ace7b29099e04b30627/src/FluentModbus/ModbusRtuSerialPort.cs#L54
+        // ASYNC-ONLY: var timeoutMessage = ModbusClientErrorMessage.WriteTimeout;
+        // ASYNC-ONLY: 
+        // ASYNC-ONLY: using var timeoutCts = new CancellationTokenSource();
+        // ASYNC-ONLY: using var timeoutRegistration = timeoutCts.Token.Register(_networkStream.Close);
+        // ASYNC-ONLY: using var cancellationRegistration = cancellationToken.Register(timeoutCts.Cancel);
+        // ASYNC-ONLY: 
+        // From the first byte sent until a complete and matching response has been received, a
+        // failure leaves the stream in an unknown state: a response that arrives late or was read
+        // in part would be taken as the answer to the next request. This is why every failure in
+        // here closes the connection. A Modbus exception response is not such a failure.
+        try
         {
-            // ASYNC-ONLY: using var timeoutCts = new CancellationTokenSource(_networkStream.ReadTimeout);
-            // ASYNC-ONLY: 
-            // ASYNC-ONLY: // https://stackoverflow.com/a/62162138
-            // ASYNC-ONLY: // https://github.com/Apollo3zehn/FluentModbus/blob/181586d88cbbef3b2b3e6ace7b29099e04b30627/src/FluentModbus/ModbusRtuSerialPort.cs#L54
-            // ASYNC-ONLY: using (timeoutCts.Token.Register(_networkStream.Close))
-            // ASYNC-ONLY: using (cancellationToken.Register(timeoutCts.Cancel))
-            // ASYNC-ONLY: {
-            // ASYNC-ONLY:     try
-            // ASYNC-ONLY:     {
-                    frameLength += _networkStream.Read(frameBuffer.Buffer, frameLength, frameBuffer.Buffer.Length - frameLength);
-            // ASYNC-ONLY:     }
-            // ASYNC-ONLY:     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            // ASYNC-ONLY:     {
-            // ASYNC-ONLY:         throw;
-            // ASYNC-ONLY:     }
-            // ASYNC-ONLY:     catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-            // ASYNC-ONLY:     {
-            // ASYNC-ONLY:         throw new TimeoutException("The asynchronous read operation timed out.");
-            // ASYNC-ONLY:     }
-            // ASYNC-ONLY:     catch (IOException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-            // ASYNC-ONLY:     {
-            // ASYNC-ONLY:         throw new TimeoutException("The asynchronous read operation timed out.");
-            // ASYNC-ONLY:     }
-            // ASYNC-ONLY: }
+            // send request
+            // ASYNC-ONLY: timeoutCts.CancelAfter(_networkStream.WriteTimeout);
+            _networkStream.Write(frameBuffer.Buffer, 0, frameLength);
 
-            /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
-                * Implementations of this method read a maximum of count bytes from the current stream and store 
-                * them in buffer beginning at offset. The current position within the stream is advanced by the 
-                * number of bytes read; however, if an exception occurs, the current position within the stream 
-                * remains unchanged. Implementations return the number of bytes read. The implementation will block 
-                * until at least one byte of data can be read, in the event that no data is available. Read returns
-                * 0 only when there is no more data in the stream and no more is expected (such as a closed socket or end of file).
-                * An implementation is free to return fewer bytes than requested even if the end of the stream has not been reached.
-                */
-            
-            if (ModbusUtils.DetectResponseFrame(unitIdentifier, _frameBuffer.Buffer.AsMemory()[..frameLength]))
+            // special case: broadcast (only for write commands)
+            if (unitIdentifier == 0)
+                return _frameBuffer.Buffer.AsSpan(0, 0);
+
+            // wait for and process response
+            frameLength = 0;
+
+            while (true)
             {
-                break;
+                // ASYNC-ONLY: timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
+                // ASYNC-ONLY: timeoutCts.CancelAfter(_networkStream.ReadTimeout);
+                var partialLength = _networkStream.Read(frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength);
+
+                /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
+                    * Implementations of this method read a maximum of count bytes from the current stream and store 
+                    * them in buffer beginning at offset. The current position within the stream is advanced by the 
+                    * number of bytes read; however, if an exception occurs, the current position within the stream 
+                    * remains unchanged. Implementations return the number of bytes read. The implementation will block 
+                    * until at least one byte of data can be read, in the event that no data is available. Read returns
+                    * 0 only when there is no more data in the stream and no more is expected (such as a closed socket or end of file).
+                    * An implementation is free to return fewer bytes than requested even if the end of the stream has not been reached.
+                    */
+                if (partialLength == 0)
+                    throw new InvalidOperationException(ErrorMessage.ModbusClient_TcpConnectionClosedUnexpectedly);
+
+                frameLength += partialLength;
+
+                if (ModbusUtils.DetectResponseFrame(unitIdentifier, frameBuffer.Buffer.AsMemory()[..frameLength]))
+                    break;
+
+                // No frame is longer than this. What has been received is not a response, and
+                // more data would not turn it into one.
+                if (frameLength == MaxFrameLength)
+                    throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
             }
-            else
+
+            // ASYNC-ONLY: // the time was up or the request was cancelled just when the response became complete: the stream is closed already
+            // ASYNC-ONLY: timeoutCts.CancelAfter(Timeout.Infinite);
+            // ASYNC-ONLY: cancellationToken.ThrowIfCancellationRequested();
+            // ASYNC-ONLY: 
+            // ASYNC-ONLY: if (timeoutCts.IsCancellationRequested)
+            // ASYNC-ONLY:     throw new TimeoutException(timeoutMessage);
+            // ASYNC-ONLY: 
+            var rawFunctionCode = frameBuffer.Buffer[1];                   // 01     Function Code
+
+            if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
             {
-                // reset length because one or more chunks of data were received and written to
-                // the buffer, but no valid Modbus frame could be detected and now the buffer is full
-                if (frameLength == _frameBuffer.Buffer.Length)
-                    frameLength = 0;
+                // unit identifier, function code, exception code and CRC, nothing else
+                if (frameLength != 5)
+                    throw new ModbusException(ModbusClientErrorMessage.InvalidExceptionResponseLength);
+
+                isExceptionResponse = true;
+            }
+
+            else if (rawFunctionCode != (byte)functionCode)
+            {
+                throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
             }
         }
+        // ASYNC-ONLY: catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        // ASYNC-ONLY: {
+        // ASYNC-ONLY:     CloseAfterFailure();
+        // ASYNC-ONLY: 
+        // ASYNC-ONLY:     // A pending operation ends because the stream is closed under it. The exception
+        // ASYNC-ONLY:     // then tells less than the reason for which the stream was closed.
+        // ASYNC-ONLY:     if (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+        // ASYNC-ONLY:         throw new OperationCanceledException(ModbusClientErrorMessage.Cancelled, ex, cancellationToken);
+        // ASYNC-ONLY: 
+        // ASYNC-ONLY:     if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        // ASYNC-ONLY:         throw new TimeoutException(timeoutMessage, ex);
+        // ASYNC-ONLY: 
+        // ASYNC-ONLY:     throw;
+        // ASYNC-ONLY: }
+        catch
+        {
+            CloseAfterFailure();
 
-        _ = reader.ReadByte();
-        var rawFunctionCode = reader.ReadByte();
+            throw;
+        }
 
-        if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
-            ProcessError(functionCode, (ModbusExceptionCode)_frameBuffer.Buffer[2]);
+        if (isExceptionResponse)
+            ProcessError(functionCode, (ModbusExceptionCode)frameBuffer.Buffer[2]);
 
-        else if (rawFunctionCode != (byte)functionCode)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
-
-        return _frameBuffer.Buffer.AsSpan(1, frameLength - 3);
+        return frameBuffer.Buffer.AsSpan(1, frameLength - 3);
     }
 
     #endregion

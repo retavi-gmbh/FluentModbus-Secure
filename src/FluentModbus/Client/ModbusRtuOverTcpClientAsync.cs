@@ -10,9 +10,13 @@ public partial class ModbusRtuOverTcpClient
     {
         // WARNING: IF YOU EDIT THIS METHOD, REFLECT ALL CHANGES ALSO IN TransceiveFrameAsync!
 
+        if (!IsConnected)
+            throw new InvalidOperationException(ModbusClientErrorMessage.NotConnected);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        
         var frameBuffer = _frameBuffer;
         var writer = _frameBuffer.Writer;
-        var reader = _frameBuffer.Reader;
 
         // build request
         if (!(0 <= unitIdentifier && unitIdentifier <= 247))
@@ -46,76 +50,111 @@ public partial class ModbusRtuOverTcpClient
         writer.Write(crc);
         frameLength = (int)writer.BaseStream.Position;
 
-        // send request
-        await _networkStream.WriteAsync(frameBuffer.Buffer, 0, frameLength, cancellationToken).ConfigureAwait(false);
+        var isExceptionResponse = false;
 
-        // special case: broadcast (only for write commands)
-        if (unitIdentifier == 0)
-            return _frameBuffer.Buffer.AsMemory(0, 0);
-
-        // wait for and process response
-        frameLength = 0;
-        reader.BaseStream.Seek(0, SeekOrigin.Begin);
-
-        while (true)
+        // The asynchronous operations of the stream do not observe its timeouts. This is why
+        // the stream is closed when the time is up or when the caller cancels the request.
+        // https://stackoverflow.com/a/62162138
+        // https://github.com/Apollo3zehn/FluentModbus/blob/181586d88cbbef3b2b3e6ace7b29099e04b30627/src/FluentModbus/ModbusRtuSerialPort.cs#L54
+        var timeoutMessage = ModbusClientErrorMessage.WriteTimeout;
+        
+        using var timeoutCts = new CancellationTokenSource();
+        using var timeoutRegistration = timeoutCts.Token.Register(_networkStream.Close);
+        using var cancellationRegistration = cancellationToken.Register(timeoutCts.Cancel);
+        
+        // From the first byte sent until a complete and matching response has been received, a
+        // failure leaves the stream in an unknown state: a response that arrives late or was read
+        // in part would be taken as the answer to the next request. This is why every failure in
+        // here closes the connection. A Modbus exception response is not such a failure.
+        try
         {
-            using var timeoutCts = new CancellationTokenSource(_networkStream.ReadTimeout);
-            
-            // https://stackoverflow.com/a/62162138
-            // https://github.com/Apollo3zehn/FluentModbus/blob/181586d88cbbef3b2b3e6ace7b29099e04b30627/src/FluentModbus/ModbusRtuSerialPort.cs#L54
-            using (timeoutCts.Token.Register(_networkStream.Close))
-            using (cancellationToken.Register(timeoutCts.Cancel))
+            // send request
+            timeoutCts.CancelAfter(_networkStream.WriteTimeout);
+            await _networkStream.WriteAsync(frameBuffer.Buffer, 0, frameLength, cancellationToken).ConfigureAwait(false);
+
+            // special case: broadcast (only for write commands)
+            if (unitIdentifier == 0)
+                return _frameBuffer.Buffer.AsMemory(0, 0);
+
+            // wait for and process response
+            frameLength = 0;
+
+            while (true)
             {
-                try
-                {
-                    frameLength += await _networkStream.ReadAsync(frameBuffer.Buffer, frameLength, frameBuffer.Buffer.Length - frameLength, cancellationToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
-                {
-                    throw new TimeoutException("The asynchronous read operation timed out.");
-                }
-                catch (IOException) when (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-                {
-                    throw new TimeoutException("The asynchronous read operation timed out.");
-                }
+                timeoutMessage = ModbusClientErrorMessage.ReadTimeout;
+                timeoutCts.CancelAfter(_networkStream.ReadTimeout);
+                var partialLength = await _networkStream.ReadAsync(frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength, cancellationToken).ConfigureAwait(false);
+
+                /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
+                    * Implementations of this method read a maximum of count bytes from the current stream and store 
+                    * them in buffer beginning at offset. The current position within the stream is advanced by the 
+                    * number of bytes read; however, if an exception occurs, the current position within the stream 
+                    * remains unchanged. Implementations return the number of bytes read. The implementation will block 
+                    * until at least one byte of data can be read, in the event that no data is available. Read returns
+                    * 0 only when there is no more data in the stream and no more is expected (such as a closed socket or end of file).
+                    * An implementation is free to return fewer bytes than requested even if the end of the stream has not been reached.
+                    */
+                if (partialLength == 0)
+                    throw new InvalidOperationException(ErrorMessage.ModbusClient_TcpConnectionClosedUnexpectedly);
+
+                frameLength += partialLength;
+
+                if (ModbusUtils.DetectResponseFrame(unitIdentifier, frameBuffer.Buffer.AsMemory()[..frameLength]))
+                    break;
+
+                // No frame is longer than this. What has been received is not a response, and
+                // more data would not turn it into one.
+                if (frameLength == MaxFrameLength)
+                    throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
             }
 
-            /* From MSDN (https://docs.microsoft.com/en-us/dotnet/api/system.io.stream.read):
-                * Implementations of this method read a maximum of count bytes from the current stream and store 
-                * them in buffer beginning at offset. The current position within the stream is advanced by the 
-                * number of bytes read; however, if an exception occurs, the current position within the stream 
-                * remains unchanged. Implementations return the number of bytes read. The implementation will block 
-                * until at least one byte of data can be read, in the event that no data is available. Read returns
-                * 0 only when there is no more data in the stream and no more is expected (such as a closed socket or end of file).
-                * An implementation is free to return fewer bytes than requested even if the end of the stream has not been reached.
-                */
+            // the time was up or the request was cancelled just when the response became complete: the stream is closed already
+            timeoutCts.CancelAfter(Timeout.Infinite);
+            cancellationToken.ThrowIfCancellationRequested();
             
-            if (ModbusUtils.DetectResponseFrame(unitIdentifier, _frameBuffer.Buffer.AsMemory()[..frameLength]))
+            if (timeoutCts.IsCancellationRequested)
+                throw new TimeoutException(timeoutMessage);
+            
+            var rawFunctionCode = frameBuffer.Buffer[1];                   // 01     Function Code
+
+            if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
             {
-                break;
+                // unit identifier, function code, exception code and CRC, nothing else
+                if (frameLength != 5)
+                    throw new ModbusException(ModbusClientErrorMessage.InvalidExceptionResponseLength);
+
+                isExceptionResponse = true;
             }
-            else
+
+            else if (rawFunctionCode != (byte)functionCode)
             {
-                // reset length because one or more chunks of data were received and written to
-                // the buffer, but no valid Modbus frame could be detected and now the buffer is full
-                if (frameLength == _frameBuffer.Buffer.Length)
-                    frameLength = 0;
+                throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
             }
         }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            CloseAfterFailure();
+        
+            // A pending operation ends because the stream is closed under it. The exception
+            // then tells less than the reason for which the stream was closed.
+            if (cancellationToken.IsCancellationRequested && ex is not OperationCanceledException)
+                throw new OperationCanceledException(ModbusClientErrorMessage.Cancelled, ex, cancellationToken);
+        
+            if (timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                throw new TimeoutException(timeoutMessage, ex);
+        
+            throw;
+        }
+        catch
+        {
+            CloseAfterFailure();
 
-        _ = reader.ReadByte();
-        var rawFunctionCode = reader.ReadByte();
+            throw;
+        }
 
-        if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
-            ProcessError(functionCode, (ModbusExceptionCode)_frameBuffer.Buffer[2]);
+        if (isExceptionResponse)
+            ProcessError(functionCode, (ModbusExceptionCode)frameBuffer.Buffer[2]);
 
-        else if (rawFunctionCode != (byte)functionCode)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
-
-        return _frameBuffer.Buffer.AsMemory(1, frameLength - 3);
+        return frameBuffer.Buffer.AsMemory(1, frameLength - 3);
     }    
 }

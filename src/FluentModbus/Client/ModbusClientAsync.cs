@@ -67,8 +67,7 @@ public abstract partial class ModbusClient
             }
         }, cancellationToken).ConfigureAwait(false);
 
-        if (buffer.Length < quantity * 2 + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: quantity * 2);
 
         return buffer.Slice(2);
     }
@@ -106,7 +105,7 @@ public abstract partial class ModbusClient
 
         var quantity = dataset.Length / 2;
 
-        await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.WriteMultipleRegisters, writer =>
+        var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.WriteMultipleRegisters, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteMultipleRegisters);            // 07     Function Code
 
@@ -126,6 +125,8 @@ public abstract partial class ModbusClient
 
             writer.Write(dataset, 0, dataset.Length);
         }, cancellationToken).ConfigureAwait(false);
+
+        ValidateWriteResponse(buffer, unitIdentifier, startingAddress, (ushort)quantity);
     }
 
     /// <summary>
@@ -157,8 +158,7 @@ public abstract partial class ModbusClient
             }
         }, cancellationToken).ConfigureAwait(false);
 
-        if (buffer.Length < (byte)Math.Ceiling((double)quantity_converted / 8) + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: (quantity_converted + 7) / 8);
 
         return buffer.Slice(2);
     }
@@ -192,8 +192,7 @@ public abstract partial class ModbusClient
             }
         }, cancellationToken).ConfigureAwait(false);
 
-        if (buffer.Length < (byte)Math.Ceiling((double)quantity_converted / 8) + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: (quantity_converted + 7) / 8);
 
         return buffer.Slice(2);
     }
@@ -246,8 +245,7 @@ public abstract partial class ModbusClient
             }
         }, cancellationToken).ConfigureAwait(false);
 
-        if (buffer.Length < quantity * 2 + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: quantity * 2);
 
         return buffer.Slice(2);
     }
@@ -264,7 +262,7 @@ public abstract partial class ModbusClient
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
         var registerAddress_converted = ConvertUshort(registerAddress);
 
-        await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.WriteSingleCoil, writer =>
+        var buffer = await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.WriteSingleCoil, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteSingleCoil);                   // 07     Function Code
 
@@ -279,6 +277,8 @@ public abstract partial class ModbusClient
                 writer.Write((ushort)(value ? 0xFF00 : 0x0000));                      // 10-11  Value
             }
         }, cancellationToken).ConfigureAwait(false);
+
+        ValidateWriteResponse(buffer, unitIdentifier_converted, registerAddress_converted, (ushort)(value ? 0xFF00 : 0x0000));
     }
 
     /// <summary>
@@ -329,7 +329,7 @@ public abstract partial class ModbusClient
         if (value.Length != 2)
             throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeEqualToTwo);
 
-        await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.WriteSingleRegister, writer =>
+        var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.WriteSingleRegister, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteSingleRegister);               // 07     Function Code
 
@@ -340,6 +340,8 @@ public abstract partial class ModbusClient
 
             writer.Write(value);                                                      // 10-11  Value
         }, cancellationToken).ConfigureAwait(false);
+
+        ValidateWriteResponse(buffer, unitIdentifier, registerAddress, (ushort)((value[0] << 8) | value[1]));
     }
 
     /// <summary>
@@ -360,7 +362,7 @@ public abstract partial class ModbusClient
         new BitArray(values)
             .CopyTo(convertedData, 0);
 
-        await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.WriteMultipleCoils, writer =>
+        var buffer = await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.WriteMultipleCoils, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.WriteMultipleCoils);                  // 07     Function Code
 
@@ -380,6 +382,8 @@ public abstract partial class ModbusClient
 
             writer.Write(convertedData);
         }, cancellationToken).ConfigureAwait(false);
+
+        ValidateWriteResponse(buffer, unitIdentifier_converted, startingAddress_converted, (ushort)quantityOfOutputs);
     }
 
     /// <summary>
@@ -482,8 +486,7 @@ public abstract partial class ModbusClient
             writer.Write(dataset, 0, dataset.Length);
         }, cancellationToken).ConfigureAwait(false);
 
-        if (buffer.Length < readQuantity * 2 + 2)
-            throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseMessageLength);
+        ValidateReadResponse(buffer, expectedByteCount: readQuantity * 2);
 
         return buffer.Slice(2);
     }

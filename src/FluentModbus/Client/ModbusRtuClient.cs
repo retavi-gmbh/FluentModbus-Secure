@@ -9,7 +9,15 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
 {
     #region Field
 
+    // unit identifier, PDU of up to 253 bytes and CRC
+    private const int MaxFrameLength = 256;
+
+    // null while the client is not connected
     private (IModbusRtuSerialPort Value, bool IsInternal)? _serialPort;
+
+    // the serial port behind an internal _serialPort, to discard what arrived before a request
+    private SerialPort? _internalSerialPort;
+
     private ModbusFrameBuffer _frameBuffer = default!;
 
     #endregion
@@ -29,7 +37,7 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     #region Properties
 
     /// <summary>
-    /// Gets the connection status of the underlying serial port.
+    /// Gets the connection status of the underlying serial port. It is <see langword="false"/> before the client is connected and after <see cref="Close"/>.
     /// </summary>
     public override bool IsConnected => _serialPort?.Value.IsOpen ?? false;
 
@@ -85,7 +93,7 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     /// <param name="endianness">Specifies the endianness of the data exchanged with the Modbus server.</param>
     public void Connect(string port, ModbusEndianness endianness)
     {
-        var serialPort = new ModbusRtuSerialPort(new SerialPort(port)
+        var serialPort = new SerialPort(port)
         {
             BaudRate = BaudRate,
             Handshake = Handshake,
@@ -93,9 +101,11 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
             StopBits = StopBits,
             ReadTimeout = ReadTimeout,
             WriteTimeout = WriteTimeout
-        });
+        };
 
-        Initialize(serialPort, isInternal: true, endianness);
+        Initialize(new ModbusRtuSerialPort(serialPort), isInternal: true, endianness);
+
+        _internalSerialPort = serialPort;
     }
 
     /// <summary>
@@ -122,15 +132,24 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
             BitConverter.IsLittleEndian && endianness == ModbusEndianness.BigEndian ||
             !BitConverter.IsLittleEndian && endianness == ModbusEndianness.LittleEndian;
 
-        _frameBuffer = new ModbusFrameBuffer(256);
+        // end the previous connection
+        Close();
 
-        if (_serialPort.HasValue && _serialPort.Value.IsInternal)
-            _serialPort.Value.Value.Close();
-
+        _frameBuffer = new ModbusFrameBuffer(MaxFrameLength);
         _serialPort = (serialPort, isInternal);
 
-        if (!serialPort.IsOpen)
-            serialPort.Open(); 
+        try
+        {
+            if (!serialPort.IsOpen)
+                serialPort.Open();
+        }
+        catch
+        {
+            // a port that could not be opened must not be used: the client stays disconnected
+            Close();
+
+            throw;
+        }
     }
 
     /// <summary>
@@ -141,6 +160,9 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
         if (_serialPort.HasValue && _serialPort.Value.IsInternal)
             _serialPort.Value.Value.Close();
 
+        _serialPort = null;
+        _internalSerialPort = null;
+
         _frameBuffer?.Dispose();
     }
 
@@ -148,6 +170,9 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     protected override Span<byte> TransceiveFrame(byte unitIdentifier, ModbusFunctionCode functionCode, Action<ExtendedBinaryWriter> extendFrame)
     {
         // WARNING: IF YOU EDIT THIS METHOD, REFLECT ALL CHANGES ALSO IN TransceiveFrameAsync!
+
+        if (!IsConnected)
+            throw new InvalidOperationException(ModbusClientErrorMessage.NotConnected);
 
         // build request
         if (!(0 <= unitIdentifier && unitIdentifier <= 247))
@@ -181,6 +206,12 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
         _frameBuffer.Writer.Write(crc);
         frameLength = (int)_frameBuffer.Writer.BaseStream.Position;
 
+        // What is in the input buffer now was received before this request is sent: a response
+        // that came too late, or noise. An RTU frame has no transaction identifier, so it could
+        // not be told from the answer to this request. (Only possible for a port the client has
+        // opened itself; IModbusRtuSerialPort has no such operation.)
+        _internalSerialPort?.DiscardInBuffer();
+
         // send request
         _serialPort!.Value.Value.Write(_frameBuffer.Buffer, 0, frameLength);
 
@@ -190,34 +221,39 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
 
         // wait for and process response
         frameLength = 0;
-        _frameBuffer.Reader.BaseStream.Seek(0, SeekOrigin.Begin);
 
         while (true)
         {
-            frameLength += _serialPort!.Value.Value.Read(_frameBuffer.Buffer, frameLength, _frameBuffer.Buffer.Length - frameLength);
+            frameLength += _serialPort!.Value.Value.Read(_frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength);
+
+            // a port that reports more than it was asked for
+            if (frameLength > MaxFrameLength)
+                throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
 
             if (ModbusUtils.DetectResponseFrame(unitIdentifier, _frameBuffer.Buffer.AsMemory()[..frameLength]))
-            {
                 break;
-            }
-            
-            else
-            {
-                // reset length because one or more chunks of data were received and written to
-                // the buffer, but no valid Modbus frame could be detected and now the buffer is full
-                if (frameLength == _frameBuffer.Buffer.Length)
-                    frameLength = 0;
-            }
+
+            // No frame is longer than this. What has been received is not a response, and
+            // more data would not turn it into one.
+            if (frameLength == MaxFrameLength)
+                throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
         }
 
-        _ = _frameBuffer.Reader.ReadByte();
-        var rawFunctionCode = _frameBuffer.Reader.ReadByte();
+        var rawFunctionCode = _frameBuffer.Buffer[1];                                   // 01     Function Code
 
         if (rawFunctionCode == (byte)ModbusFunctionCode.Error + (byte)functionCode)
+        {
+            // unit identifier, function code, exception code and CRC, nothing else
+            if (frameLength != 5)
+                throw new ModbusException(ModbusClientErrorMessage.InvalidExceptionResponseLength);
+
             ProcessError(functionCode, (ModbusExceptionCode)_frameBuffer.Buffer[2]);
+        }
 
         else if (rawFunctionCode != (byte)functionCode)
+        {
             throw new ModbusException(ErrorMessage.ModbusClient_InvalidResponseFunctionCode);
+        }
 
         return _frameBuffer.Buffer.AsSpan(1, frameLength - 3);
     }
