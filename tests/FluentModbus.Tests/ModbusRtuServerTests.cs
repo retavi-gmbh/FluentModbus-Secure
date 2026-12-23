@@ -14,6 +14,32 @@ public class ModbusRtuServerTests : IClassFixture<XUnitFixture>
     }
 
     [Fact]
+    public void IsConnected_ReflectsAnExternallyProvidedSerialPort()
+    {
+        // Arrange
+        var firstPort = new DuplexSerialPort();
+        var secondPort = new DuplexSerialPort();
+
+        using var server = new ModbusRtuServer(unitIdentifier: 1);
+
+        Assert.False(server.IsConnected);
+
+        // Act + Assert: the port the application provides counts like one the server opens itself
+        server.Start(firstPort);
+        Assert.True(server.IsConnected);
+
+        // a restart on another port follows that port, not the previous one
+        server.Stop();
+        Assert.False(server.IsConnected);
+
+        server.Start(secondPort);
+        Assert.True(server.IsConnected);
+
+        secondPort.Close();
+        Assert.False(server.IsConnected);
+    }
+
+    [Fact]
     public async Task ServerHandlesRequestFire()
     {
         // Arrange

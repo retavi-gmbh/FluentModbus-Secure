@@ -193,6 +193,8 @@
   asynchronous server.
 
 ### Bug fixes
+- RTU server: `IsConnected` was always false for a serial port passed to
+  `Start(IModbusRtuSerialPort)` (fixed in the original project as #144 in v5.3.2).
 - Server: `StartSecure` with invalid options no longer leaves a listener behind that holds the port.
 - Server: a failed accept no longer ends the accept loop; before, the server stayed up but took
   no new connections. Loops of an earlier `Start` end reliably when the server is started again.
