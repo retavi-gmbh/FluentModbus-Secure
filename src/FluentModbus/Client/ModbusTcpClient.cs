@@ -248,6 +248,11 @@ public partial class ModbusTcpClient : ModbusClient, IDisposable
         try { _networkStream?.Dispose(); }
         catch { /* the connection is already broken */ }
 
+        // The frame buffer is not handed back to the pool here. The application did not ask for
+        // the connection to end and may still hold the result of an earlier request, which
+        // lies in this buffer; the pool would give the same memory to someone else.
+        _frameBuffer = default!;
+
         Disconnect();
     }
 
