@@ -1,44 +1,55 @@
 #if !NETSTANDARD2_0
+using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
 
 namespace FluentModbus;
 
-/// <summary>
-/// Per-connection state for a Modbus/TCP Security server connection: the server security options
-/// plus the authenticated client's role and certificate.
-/// </summary>
 internal sealed class ModbusSecureSession : IDisposable
 {
     // Denied requests are logged at most once per interval for each connection: a client that
     // polls without the right to do so must not flood the audit log.
     private static readonly TimeSpan _denialLogInterval = TimeSpan.FromSeconds(10);
 
-    private long _lastDenialLogTicks;
-    private int _suppressedDenials;
+    private readonly long _startTimestamp = Stopwatch.GetTimestamp();
+    private readonly TimeSpan? _maxLifetime;
+    private readonly DateTime? _certificatesExpireAtUtc;
 
-    public ModbusSecureSession(ModbusTcpServerSecurityOptions options, string? role, X509Certificate2? clientCertificate)
+    private long _lastDenialLogTimestamp;
+    private bool _hasLoggedDenial;
+    private int _suppressedDenials;
+    private readonly object _denialLock = new();
+
+    /// <param name="options">The options the server was started with.</param>
+    /// <param name="role">The role from the client certificate.</param>
+    /// <param name="clientCertificate">The client certificate; the session owns and disposes it.</param>
+    /// <param name="chainExpiresAtUtc">The earliest end of validity in the validated chain, if the built-in validation determined it.</param>
+    public ModbusSecureSession(ModbusTcpServerSecurityOptions options, string? role, X509Certificate2? clientCertificate, DateTime? chainExpiresAtUtc = null)
     {
         Options = options;
         Role = role;
         ClientCertificate = clientCertificate;
 
-        // The certificate was valid at the handshake. The session ends when the certificate
-        // expires, or earlier if the application limits the lifetime of a session.
-        DateTime? expiresAt = clientCertificate?.NotAfter.ToUniversalTime();
+        // The certificates were valid at the handshake. The session ends when the first of them
+        // expires (the client certificate or a CA certificate above it) ...
+        _certificatesExpireAtUtc = chainExpiresAtUtc ?? clientCertificate?.NotAfter.ToUniversalTime();
 
-        if (options.MaxSessionLifetime is { } lifetime)
-        {
-            var lifetimeEnd = DateTime.UtcNow + lifetime;
-
-            if (expiresAt is null || lifetimeEnd < expiresAt)
-                expiresAt = lifetimeEnd;
-        }
-
-        ExpiresAtUtc = expiresAt;
+        // ... or earlier if the application limits the lifetime of a session. The lifetime is
+        // measured with a clock that only runs forward: setting the system time back must not
+        // extend a session.
+        _maxLifetime = options.MaxSessionLifetime;
     }
 
-    /// <summary>The moment this session ends, or <see langword="null"/> if it has no end.</summary>
-    public DateTime? ExpiresAtUtc { get; }
+    /// <summary>Whether the session has ended and no request may be served anymore.</summary>
+    public bool IsExpired
+    {
+        get
+        {
+            if (_maxLifetime is { } maxLifetime && Elapsed(_startTimestamp) >= maxLifetime)
+                return true;
+
+            return _certificatesExpireAtUtc is { } expiresAt && DateTime.UtcNow >= expiresAt;
+        }
+    }
 
     public ModbusTcpServerSecurityOptions Options { get; }
 
@@ -47,23 +58,31 @@ internal sealed class ModbusSecureSession : IDisposable
     public X509Certificate2? ClientCertificate { get; }
 
     /// <summary>
-    /// Decides whether a denied request is logged now. Returns the number of denials that were
-    /// not logged since the last entry, or -1 if this one is not to be logged either.
+    /// Registers a denied request. Returns the number of denials that were not logged since the
+    /// last entry if this one is to be logged, or -1 if it is not.
     /// </summary>
     public int RegisterDenial()
     {
-        var now = DateTime.UtcNow.Ticks;
-        var last = Interlocked.Read(ref _lastDenialLogTicks);
-
-        if (last != 0 && now - last < _denialLogInterval.Ticks)
+        lock (_denialLock)
         {
-            Interlocked.Increment(ref _suppressedDenials);
-            return -1;
-        }
+            if (_hasLoggedDenial && Elapsed(_lastDenialLogTimestamp) < _denialLogInterval)
+            {
+                _suppressedDenials++;
+                return -1;
+            }
 
-        Interlocked.Exchange(ref _lastDenialLogTicks, now);
-        return Interlocked.Exchange(ref _suppressedDenials, 0);
+            _hasLoggedDenial = true;
+            _lastDenialLogTimestamp = Stopwatch.GetTimestamp();
+
+            var suppressed = _suppressedDenials;
+            _suppressedDenials = 0;
+
+            return suppressed;
+        }
     }
+
+    private static TimeSpan Elapsed(long startTimestamp)
+        => TimeSpan.FromSeconds((Stopwatch.GetTimestamp() - startTimestamp) / (double)Stopwatch.Frequency);
 
     public void Dispose()
     {

@@ -17,9 +17,6 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     // authorization override which is compiled for netstandard2.1 and net8.0.
     private readonly object? _session;
 
-    // The moment the secure session ends, if it has an end.
-    private readonly DateTime? _sessionExpiresAtUtc;
-
     // 7 byte MBAP header + 253 byte PDU
     private const int MaxFrameLength = 260;
     private const int MbapHeaderLength = 7;
@@ -60,10 +57,6 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
         _tcpServer = tcpServer;
         _session = session;
 
-#if !NETSTANDARD2_0
-        _sessionExpiresAtUtc = (session as ModbusSecureSession)?.ExpiresAtUtc;
-#endif
-
         var remoteEndPoint = (IPEndPoint)_tcpClient.Client.RemoteEndPoint!;
 
         _remoteEndPoint = remoteEndPoint.ToString();
@@ -89,7 +82,12 @@ internal class ModbusTcpRequestHandler : ModbusRequestHandler, IDisposable
     /// Whether the secure session of this connection has ended (client certificate expired or
     /// maximum lifetime reached). Always <see langword="false"/> for plain Modbus TCP.
     /// </summary>
-    public bool IsSessionExpired => _sessionExpiresAtUtc is { } expiresAt && DateTime.UtcNow >= expiresAt;
+    public bool IsSessionExpired =>
+#if !NETSTANDARD2_0
+        _session is ModbusSecureSession { IsExpired: true };
+#else
+        false;
+#endif
 
     protected override int RequestEnd => Length;
 

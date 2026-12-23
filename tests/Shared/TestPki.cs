@@ -34,6 +34,12 @@ internal sealed class CertificateSpec
 
     public DateTimeOffset? NotAfter { get; init; }
 
+    /// <summary>Further extensions, for example a CRL distribution point.</summary>
+    public X509Extension[] ExtraExtensions { get; init; } = Array.Empty<X509Extension>();
+
+    /// <summary>Lets the certificate be valid for longer than its issuer, which a CA normally does not do.</summary>
+    public bool MayOutliveIssuer { get; init; }
+
     public static CertificateSpec Server(string commonName = "localhost") => new()
     {
         CommonName = commonName,
@@ -75,7 +81,7 @@ internal static class TestPki
         return Reimport(selfSigned);
     }
 
-    public static X509Certificate2 CreateIntermediateCa(X509Certificate2 issuer, string name = "FluentModbus Test Intermediate CA")
+    public static X509Certificate2 CreateIntermediateCa(X509Certificate2 issuer, string name = "FluentModbus Test Intermediate CA", DateTimeOffset? notAfter = null)
     {
         using var rsa = RSA.Create(2048);
 
@@ -86,7 +92,7 @@ internal static class TestPki
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
         request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(issuer, includeKeyIdentifier: true, includeIssuerAndSerial: false));
 
-        using var issued = request.Create(issuer, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(5), NewSerial());
+        using var issued = request.Create(issuer, DateTimeOffset.UtcNow.AddDays(-1), notAfter ?? DateTimeOffset.UtcNow.AddYears(5), NewSerial());
         using var withKey = issued.CopyWithPrivateKey(rsa);
 
         return Reimport(withKey);
@@ -135,12 +141,28 @@ internal static class TestPki
         else if (spec.Role is not null)
             request.CertificateExtensions.Add(new X509Extension(new Oid(RoleOid), EncodeUtf8String(spec.Role), spec.RoleExtensionCritical));
 
+        foreach (var extension in spec.ExtraExtensions)
+            request.CertificateExtensions.Add(extension);
+
         // A leaf may not start before its issuer.
         var notBefore = spec.NotBefore ?? DateTimeOffset.UtcNow.AddHours(-12);
         var notAfter = spec.NotAfter ?? DateTimeOffset.UtcNow.AddYears(1);
 
-        using var issued = request.Create(issuer, notBefore, notAfter, NewSerial());
+        X509Certificate2 issued;
+
+        if (spec.MayOutliveIssuer)
+        {
+            // this overload does not compare the validity with the issuer's
+            using var issuerKey = issuer.GetRSAPrivateKey()!;
+            issued = request.Create(issuer.SubjectName, X509SignatureGenerator.CreateForRSA(issuerKey, RSASignaturePadding.Pkcs1), notBefore, notAfter, NewSerial());
+        }
+        else
+        {
+            issued = request.Create(issuer, notBefore, notAfter, NewSerial());
+        }
+
         using var withKey = issued.CopyWithPrivateKey(rsa);
+        issued.Dispose();
 
         return Reimport(withKey);
     }
@@ -187,7 +209,11 @@ internal static class TestPki
             tbs.WriteEncodedValue(issuer.SubjectName.RawData);
             tbs.WriteUtcTime(thisUpdate);
 
-            if (nextUpdate is not null)
+            // RFC 5280: UTCTime through the year 2049, GeneralizedTime from 2050 on
+            if (nextUpdate is { Year: >= 2050 })
+                tbs.WriteGeneralizedTime(nextUpdate.Value, omitFractionalSeconds: true);
+
+            else if (nextUpdate is not null)
                 tbs.WriteUtcTime(nextUpdate.Value);
 
             if (revoked.Length > 0)

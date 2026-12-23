@@ -94,7 +94,42 @@
   loops of the server. Such exceptions are now swallowed. Log entries are no longer written
   while the server lock is held.
 
+- Modbus/TCP Security: a certificate in `TrustedRootCertificates` that was meant to be trusted
+  as one particular peer (for example a self-signed certificate, which usually says of itself
+  that it is a CA) could be used by its holder to issue certificates with any role. Individual
+  peer certificates now go into the new `TrustedPeerCertificates`, where they are accepted as
+  they are and never used as issuers; a certificate from `TrustedRootCertificates` that is
+  presented as the peer certificate itself is rejected.
+- Modbus/TCP Security: during the handshake both sides fetched a missing issuer certificate from
+  the address named in the peer's certificate (authority information access), for a peer that had
+  not proven anything yet. Nothing is fetched anymore; peers have to send their intermediate
+  certificates.
+- Modbus/TCP Security: `RevocationMode.Online` together with `TrustedRootCertificates` never
+  fetched a revocation list and rejected every certificate (observed with .NET 10 on Linux). It
+  now works on net8.0 with self-signed roots in that collection; other combinations are refused
+  when the connection is set up.
+- Modbus/TCP Security, offline revocation: a list with an issuing distribution point that was
+  not marked critical was used as if it were the complete list of the CA. A list whose "next
+  update" was the last representable date made every handshake fail. `Load` silently returned
+  only the first list of a PEM text with several lists; it now refuses such text, and `LoadAll`
+  / `LoadAllFromFile` load all of them.
+- Modbus/TCP Security, server: the options object was read again for every connection but only
+  validated at the start. Emptying `TrustedRootCertificates` while the server ran let the
+  operating system's trust store decide, and setting a callback switched the offline revocation
+  check off. The server now works with a copy of the options taken when it starts. Revocation
+  lists are replaced with the new `ModbusTcpServer.UpdateRevocationLists`, which refuses lists
+  older than the ones in use.
+- Modbus/TCP Security, server: a connection is also closed when a CA certificate of the client's
+  chain expires, and `MaxSessionLifetime` is measured with a clock that cannot be set back.
+
 ### Changed behaviour
+- Modbus/TCP Security: self-signed or otherwise individually trusted certificates must be moved
+  from `TrustedRootCertificates` to `TrustedPeerCertificates`.
+- Modbus/TCP Security, server: with `RequireClientCertificate = false` and
+  `TrustedRootCertificates` a client without a certificate is accepted (before: rejected). The
+  server does not ask for a certificate then, so every client is anonymous and has no role.
+- Modbus/TCP Security: a client certificate whose role extension is marked critical is accepted
+  (before: rejected as an unknown critical extension). New: `ModbusCertificateRevocationList.CrlNumber`.
 - TCP server: `MaxConnections` is 100 by default (before: no limit). Set it to zero for no limit.
 - Modbus/TCP Security, server: the log entry for a failed handshake (8020) no longer carries the
   exception object; it follows in a separate entry at level Debug.

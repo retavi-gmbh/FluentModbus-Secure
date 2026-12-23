@@ -137,10 +137,17 @@ public class SecureRevocationTests : IClassFixture<XUnitFixture>, IDisposable
 
         var delta = TestPki.CreateCrl(_root, None, now, now.AddDays(1), ("2.5.29.27", true, new byte[] { 0x02, 0x01, 0x01 }));
         var partitioned = TestPki.CreateCrl(_root, None, now, now.AddDays(1), ("2.5.29.28", true, new byte[] { 0x30, 0x00 }));
+        var partitionedNotCritical = TestPki.CreateCrl(_root, None, now, now.AddDays(1), ("2.5.29.28", false, new byte[] { 0x30, 0x00 }));
+        var unknownCritical = TestPki.CreateCrl(_root, None, now, now.AddDays(1), ("1.2.3.4", true, new byte[] { 0x05, 0x00 }));
         var harmless = TestPki.CreateCrl(_root, None, now, now.AddDays(1), ("1.2.3.4", false, new byte[] { 0x05, 0x00 }), ("2.5.29.20", false, new byte[] { 0x02, 0x01, 0x05 }));
 
         Assert.Contains("delta", ModbusCertificateRevocationList.Load(delta).UnsupportedReason);
-        Assert.Contains("2.5.29.28", ModbusCertificateRevocationList.Load(partitioned).UnsupportedReason);
+        Assert.Contains("issuing distribution point", ModbusCertificateRevocationList.Load(partitioned).UnsupportedReason);
+
+        // A list for a part of the certificates is not a complete list, whether the CA marked the
+        // extension critical or not.
+        Assert.Contains("issuing distribution point", ModbusCertificateRevocationList.Load(partitionedNotCritical).UnsupportedReason);
+        Assert.Contains("1.2.3.4", ModbusCertificateRevocationList.Load(unknownCritical).UnsupportedReason);
         Assert.Null(ModbusCertificateRevocationList.Load(harmless).UnsupportedReason);
     }
 
@@ -329,11 +336,104 @@ public class SecureRevocationTests : IClassFixture<XUnitFixture>, IDisposable
 
         Assert.True(IsServed(endpoint, _revoked));
 
-        // the certificate is revoked while the server runs
-        options.RevocationLists = Lists(TestPki.CreateCrl(_root, _revoked));
+        // The certificate is revoked while the server runs. Changing the options object has no
+        // effect on the running server ...
+        var newLists = Lists(TestPki.CreateCrl(_root, new[] { _revoked }, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1), CrlNumber(2)));
+        options.RevocationLists = newLists;
+
+        Assert.True(IsServed(endpoint, _revoked));
+
+        // ... the lists are replaced through the server
+        server.UpdateRevocationLists(newLists);
 
         Assert.False(IsServed(endpoint, _revoked));
         Assert.True(IsServed(endpoint, _good));
+    }
+
+    private static (string Oid, bool Critical, byte[] Value) CrlNumber(byte number)
+        => ("2.5.29.20", false, new byte[] { 0x02, 0x01, number });
+
+    [Fact]
+    public void Server_DoesNotReplaceListsByOlderOnes()
+    {
+        var endpoint = EndpointSource.GetNext();
+        var issued = DateTimeOffset.UtcNow.AddHours(-2);
+
+        byte[] List(byte number, DateTimeOffset thisUpdate, params X509Certificate2[] revoked)
+            => TestPki.CreateCrl(_root, revoked, thisUpdate, DateTimeOffset.UtcNow.AddDays(1), CrlNumber(number));
+
+        var current = List(5, issued.AddHours(1), _revoked);
+        var options = ServerOptions(current);
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, options);
+
+        Assert.False(IsServed(endpoint, _revoked));
+
+        // an older list, on which the certificate is not revoked yet, is replayed
+        var older = Lists(List(4, issued));
+        var exception = Assert.Throws<ArgumentException>(() => server.UpdateRevocationLists(older));
+
+        Assert.Contains("older", exception.Message);
+        Assert.False(IsServed(endpoint, _revoked));
+
+        // the same list again and a newer one are fine
+        server.UpdateRevocationLists(Lists(current));
+        server.UpdateRevocationLists(Lists(List(6, issued.AddHours(1.5), _revoked)));
+        Assert.False(IsServed(endpoint, _revoked));
+
+        // the application can insist
+        server.UpdateRevocationLists(older, allowOlderLists: true);
+        Assert.True(IsServed(endpoint, _revoked));
+    }
+
+    [Fact]
+    public void UpdateRevocationLists_RequiresASecureServer()
+    {
+        using var server = new ModbusTcpServer();
+
+        Assert.Throws<InvalidOperationException>(() => server.UpdateRevocationLists(Lists(TestPki.CreateCrl(_root))));
+
+        server.Start(EndpointSource.GetNext());
+
+        Assert.Throws<InvalidOperationException>(() => server.UpdateRevocationLists(Lists(TestPki.CreateCrl(_root))));
+    }
+
+    [Fact]
+    public void List_ThatNamesTheLastRepresentableDate_CanBeUsed()
+    {
+        var crl = TestPki.CreateCrl(_root, new[] { _revoked }, DateTimeOffset.UtcNow.AddMinutes(-1), new DateTimeOffset(9999, 12, 31, 23, 59, 59, TimeSpan.Zero));
+
+        Assert.True(IsServed(ServerOptions(crl), _good));
+        Assert.False(IsServed(ServerOptions(crl), _revoked));
+    }
+
+    [Fact]
+    public void Load_RefusesSeveralListsInOnePemText_AndLoadAllReturnsThem()
+    {
+        using var otherRoot = TestPki.CreateRootCa("Other CA");
+
+        var pem = TestPki.CrlToPem(TestPki.CreateCrl(_root)) + "\n" + TestPki.CrlToPem(TestPki.CreateCrl(otherRoot, _revoked)) + "\n";
+        var data = System.Text.Encoding.ASCII.GetBytes(pem);
+
+        var exception = Assert.Throws<CryptographicException>(() => ModbusCertificateRevocationList.Load(data));
+        Assert.Contains("2 certificate revocation lists", exception.Message);
+
+        var lists = ModbusCertificateRevocationList.LoadAll(data);
+
+        Assert.Equal(2, lists.Count);
+        Assert.Equal(0, lists[0].RevokedCertificateCount);
+        Assert.Equal(1, lists[1].RevokedCertificateCount);
+        Assert.Contains("Other CA", lists[1].Issuer);
+    }
+
+    [Fact]
+    public void Load_ReadsTheCrlNumber()
+    {
+        var now = DateTimeOffset.UtcNow.AddMinutes(-1);
+
+        Assert.Equal(7, ModbusCertificateRevocationList.Load(TestPki.CreateCrl(_root, None, now, now.AddDays(1), CrlNumber(7))).CrlNumber);
+        Assert.Null(ModbusCertificateRevocationList.Load(TestPki.CreateCrl(_root, None, now, now.AddDays(1))).CrlNumber);
     }
 
     // ----- two-level PKI -----

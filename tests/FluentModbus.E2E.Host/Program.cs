@@ -143,7 +143,7 @@ static int RunServer(HostOptions options)
 
                 // replaces the revocation lists while the server runs
                 case "reload-crl":
-                    activeSecurityOptions!.RevocationLists = HostSecurity.LoadRevocationLists(parts[1]);
+                    server.UpdateRevocationLists(HostSecurity.LoadRevocationLists(parts[1]));
                     Console.WriteLine("OK");
                     break;
 

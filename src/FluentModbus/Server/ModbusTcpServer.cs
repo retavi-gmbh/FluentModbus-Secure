@@ -716,6 +716,9 @@ public partial class ModbusTcpServer : ModbusServer
         StopCore(nextProvider: null);
     }
 
+    // called while holding 'Lock'
+    partial void OnStopped();
+
     private void StopCore(ITcpClientProvider? nextProvider)
     {
         // cancels the token of the current start: its loops end, handshakes in progress are
@@ -728,6 +731,7 @@ public partial class ModbusTcpServer : ModbusServer
         {
             start = _start;
             _start = null;
+            OnStopped();
         }
 
         if (start?.Provider is not null && !start.LeaveOpen && !ReferenceEquals(start.Provider, nextProvider))

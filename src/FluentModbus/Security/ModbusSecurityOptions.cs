@@ -29,11 +29,27 @@ public abstract class ModbusTcpSecurityOptions
 #endif
 
     /// <summary>
-    /// A set of root certificates used to validate the peer certificate. Set this for private-CA
-    /// or self-signed deployments (typical for Modbus). When <see langword="null"/> or empty, the
-    /// operating system's trust store is used instead.
+    /// The certificate authorities whose certificates are accepted: a peer certificate is valid if
+    /// its chain leads to one of these certificates. Set this for a private CA (typical for
+    /// Modbus). Every certificate in this collection is trusted as an ISSUER - whoever holds its
+    /// private key can issue certificates with any name and any role. To trust one particular
+    /// peer certificate (for example a self-signed one), use <see cref="TrustedPeerCertificates"/>
+    /// instead; a certificate from this collection that is presented as the peer certificate
+    /// itself is rejected. When this collection and <see cref="TrustedPeerCertificates"/> are
+    /// empty, the operating system's trust store decides.
     /// </summary>
     public X509Certificate2Collection? TrustedRootCertificates { get; set; }
+
+    /// <summary>
+    /// Individual peer certificates that are accepted as they are ("pinning"): a peer is trusted
+    /// if it presents exactly one of these certificates (and proves possession of its private
+    /// key in the TLS handshake). Such a certificate is never used as an issuer: a certificate
+    /// signed with its key is not accepted, whatever the pinned certificate says about itself.
+    /// The validity period and the extended key usage are still checked; revocation is not (remove
+    /// the certificate from this collection instead). Can be combined with
+    /// <see cref="TrustedRootCertificates"/>.
+    /// </summary>
+    public X509Certificate2Collection? TrustedPeerCertificates { get; set; }
 
     /// <summary>
     /// Intermediate CA certificates that are sent to the peer together with <see cref="Certificate"/>,
@@ -65,12 +81,15 @@ public abstract class ModbusTcpSecurityOptions
     /// <summary>
     /// The revocation lists for <see cref="ModbusRevocationMode.Offline"/>. A list is needed for
     /// every CA that issued a certificate of the peer's chain below the trusted certificate (for a
-    /// certificate issued by the root directly: the list of the root). To update the lists while
-    /// the server runs, assign a new collection; it is used from the next handshake on. Only
-    /// available on net8.0.
+    /// certificate issued by the root directly: the list of the root). A server reads its options
+    /// when it starts; to update the lists while it runs, call
+    /// <c>ModbusTcpServer.UpdateRevocationLists</c>. Only available on net8.0.
     /// </summary>
     public IReadOnlyCollection<ModbusCertificateRevocationList>? RevocationLists { get; set; }
 #endif
+
+    internal static X509Certificate2Collection? Copy(X509Certificate2Collection? certificates)
+        => certificates is null ? null : new X509Certificate2Collection(certificates);
 
     /// <summary>
     /// For <see cref="ModbusRevocationMode.Offline"/>: whether a revocation list is still used
@@ -115,7 +134,9 @@ public enum ModbusRevocationMode
     /// <summary>
     /// The operating system fetches revocation information from the address named in the
     /// certificate (CRL distribution point or OCSP). If it cannot be reached, the certificate is
-    /// rejected. Many OT networks cannot reach these addresses.
+    /// rejected. Many OT networks cannot reach these addresses. Together with
+    /// <see cref="ModbusTcpSecurityOptions.TrustedRootCertificates"/> this requires the net8.0
+    /// build and self-signed root certificates in that collection.
     /// </summary>
     Online = 1,
 
@@ -163,6 +184,9 @@ public sealed class ModbusTcpServerSecurityOptions : ModbusTcpSecurityOptions
     /// <summary>
     /// Whether the server requires the client to present a certificate (mutual TLS). The Modbus
     /// Security specification mandates mutual authentication, so the default is <see langword="true"/>.
+    /// When <see langword="false"/>, the server does not ask for a certificate at all: every
+    /// client is anonymous and has no role, also one that owns a certificate. With
+    /// <see cref="DenyByDefault"/> such clients get every request rejected.
     /// </summary>
     public bool RequireClientCertificate { get; set; } = true;
 
@@ -219,6 +243,26 @@ public sealed class ModbusTcpServerSecurityOptions : ModbusTcpSecurityOptions
     /// every authenticated client to invoke every function code.
     /// </summary>
     public bool DenyByDefault { get; set; } = true;
+
+    /// <summary>
+    /// A copy that a running server works with: changes the application makes to its options
+    /// object afterwards have no effect on the server, and with that cannot switch off a check
+    /// that was validated when the server started.
+    /// </summary>
+    internal ModbusTcpServerSecurityOptions Snapshot()
+    {
+        var copy = (ModbusTcpServerSecurityOptions)MemberwiseClone();
+
+        copy.TrustedRootCertificates = Copy(TrustedRootCertificates);
+        copy.TrustedPeerCertificates = Copy(TrustedPeerCertificates);
+        copy.IntermediateCertificates = Copy(IntermediateCertificates);
+
+#if NET8_0_OR_GREATER
+        copy.RevocationLists = RevocationLists?.ToArray();
+#endif
+
+        return copy;
+    }
 }
 
 /// <summary>
