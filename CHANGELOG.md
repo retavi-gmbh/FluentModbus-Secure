@@ -126,6 +126,21 @@
   addresses of a buffer was written to or read from the memory behind it. They now throw an
   `ArgumentOutOfRangeException`. The library itself does not call them with addresses from the
   network; applications that do were affected.
+- Clients: after a request had run into a timeout, the response that arrived late was returned
+  as the answer to the next request, and so on for every request that followed (TCP, also over
+  TLS, RTU over TCP and RTU). The TCP client now compares the transaction identifier and the unit
+  identifier of a response with the request, and the TCP and RTU over TCP clients close the
+  connection after every request that did not end with a complete, matching response. The RTU
+  client discards what was received before it sends a request.
+- Clients: a server could return more data than requested, a wrong byte count, a write response
+  that names another address or value, or an exception response without an exception code; all
+  of these were accepted or misreported. Responses are now checked against the request, and read
+  methods return exactly the requested amount.
+- TCP and RTU over TCP clients: the read and write timeouts were infinite by default, and the
+  read timeout started anew with every part of a response, so a server that sent a byte now and
+  then could hold a request for a very long time. The RTU over TCP client looped forever at full
+  CPU load when the server closed the connection instead of answering. The RTU clients kept
+  reading without end when the received data never became a valid frame.
 
 ### Changed behaviour
 - Modbus/TCP Security: self-signed or otherwise individually trusted certificates must be moved
@@ -136,6 +151,28 @@
 - Modbus/TCP Security: a client certificate whose role extension is marked critical is accepted
   (before: rejected as an unknown critical extension). New: `ModbusCertificateRevocationList.CrlNumber`.
 - TCP server: `MaxConnections` is 100 by default (before: no limit). Set it to zero for no limit.
+- `ModbusTcpClient`, `ModbusRtuOverTcpClient`: `ReadTimeout` and `WriteTimeout` are 5000 ms by
+  default (before: infinite; `Timeout.Infinite` is still accepted). `ReadTimeout` also limits the
+  whole response: a synchronous request ends after at most twice that time with an `IOException`
+  (inner exception `TimeoutException`), an asynchronous one with a `TimeoutException`. As
+  before, the values are not applied to an externally managed `TcpClient`.
+- `ModbusTcpClient`, `ModbusRtuOverTcpClient`: after a timeout, an I/O error, a cancelled
+  asynchronous request or a response that does not match the request, the connection is closed
+  and `IsConnected` is false; the application has to connect again. This also closes the
+  connection of a `TcpClient` passed to `Initialize`. A Modbus exception response keeps the
+  connection.
+- `ModbusTcpClient`: a response whose unit identifier differs from the request is rejected. A
+  device that answers with another unit identifier than it was asked with no longer works.
+- Clients: a request on a client that is not connected throws an `InvalidOperationException`
+  (before: `NullReferenceException` or `ObjectDisposedException`). `IsConnected` is false after
+  `Disconnect()` / `Close()` also for an externally managed `TcpClient` or serial port.
+- Clients, asynchronous requests: a token that is already cancelled throws
+  `OperationCanceledException` without touching the connection; cancelling a running request
+  closes the connection. The write is limited by `WriteTimeout`.
+- RTU clients: 256 received bytes without a valid frame end the request with a
+  `ModbusException`. `ModbusRtuClient` discards the input buffer before each request (for a port
+  it opened itself and for a `SerialPort` wrapped in `ModbusRtuSerialPort`; other
+  implementations of `IModbusRtuSerialPort` are used as before).
 - Modbus/TCP Security, server: the log entry for a failed handshake (8020) no longer carries the
   exception object; it follows in a separate entry at level Debug.
 - TCP server: a single failed accept no longer costs a pause of one second.

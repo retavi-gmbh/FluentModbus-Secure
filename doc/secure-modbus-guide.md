@@ -65,6 +65,11 @@ client.WriteSingleRegister(0, 0, (short)42);
 If the client is not allowed to do something, the call throws a `ModbusException` with
 `ExceptionCode == ModbusExceptionCode.IllegalFunction`.
 
+A request that fails in any other way (timeout, I/O error, a response that does not belong to
+the request) closes the connection, because a response that arrives late must not be taken as
+the answer to the next request. `IsConnected` is then false; call `Connect` again. `ReadTimeout`
+and `WriteTimeout` are 5 seconds by default.
+
 ### Options you can set
 
 - `SslProtocols` – TLS version (default: TLS 1.2, plus TLS 1.3 on net8.0).
@@ -264,6 +269,11 @@ client.WriteSingleRegister(0, 0, (short)42);
 
 Darf der Client etwas nicht, wirft der Aufruf eine `ModbusException` mit
 `ExceptionCode == ModbusExceptionCode.IllegalFunction`.
+
+Eine Anfrage, die auf andere Weise scheitert (Zeitüberschreitung, E/A-Fehler, eine Antwort, die
+nicht zur Anfrage gehört), schließt die Verbindung, damit eine verspätete Antwort nicht als Antwort
+auf die nächste Anfrage gilt. `IsConnected` ist dann false; `Connect` muss erneut aufgerufen
+werden. `ReadTimeout` und `WriteTimeout` stehen standardmäßig auf 5 Sekunden.
 
 ### Optionen
 

@@ -150,7 +150,7 @@ internal sealed class GuardedLogger : ILogger
         _logger = logger;
     }
 
-#pragma warning disable CS8633, CS8766, CS8767 // the nullability of ILogger differs between the versions of the package
+#pragma warning disable CS8633, CS8714, CS8766, CS8767 // the nullability of ILogger differs between the versions of the package
     public IDisposable BeginScope<TState>(TState state)
     {
         try
