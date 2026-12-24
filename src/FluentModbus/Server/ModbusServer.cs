@@ -418,6 +418,11 @@ public abstract class ModbusServer : IDisposable
 
         if (!IsAsynchronous)
         {
+            // Stopping leaves the event set (that is how the previous task was woken up), and
+            // every start begins with a stop. Without this the new task would run once right
+            // away and process a request that has already arrived without Update() being called.
+            _manualResetEvent.Reset();
+
             // only process requests when it is explicitly triggered
             _task_process_requests = Task.Run(() =>
             {

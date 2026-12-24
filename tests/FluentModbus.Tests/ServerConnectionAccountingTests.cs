@@ -240,9 +240,12 @@ public class ServerConnectionAccountingTests : IClassFixture<XUnitFixture>, IDis
             for (var i = 0; i < 8; i++)
                 second.Add(ConnectWithoutHandshake(endpoint2));
 
+            // Assert: three handshakes are in progress, the others had to make room. Seen from
+            // the client a connection is also open as long as the server has not accepted it or
+            // has not finished closing it, so the number is given time to settle, and then has
+            // to stay where it is.
+            Assert.True(WaitUntil(() => second.Count(IsOpen) == 3, 20000), "The number of open connections did not become three.");
             Thread.Sleep(500);
-
-            // Assert: never more than three handshakes in progress
             Assert.Equal(3, second.Count(IsOpen));
 
             // and the places are not lost either

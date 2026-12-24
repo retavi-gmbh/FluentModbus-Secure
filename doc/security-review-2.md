@@ -399,7 +399,8 @@ Stand: 2026-12-24. Windows (Schannel) und die netstandard-Builds standen unter �
 Beides wurde nachgeholt: Zwei Testprojekte laufen gegen den netstandard2.0- und den
 netstandard2.1-Build, und die CI führt die Unit-Tests zusätzlich unter Windows Server 2022 aus.
 Der erste Windows-Lauf endete mit 9 fehlgeschlagenen von 433 Tests. Daraus ergaben sich vier
-weitere Befunde; alle sind behoben.
+weitere Befunde, ein fünfter aus einem Test, der in der CI gelegentlich fehlschlug; alle sind
+behoben.
 
 | ID | Schwere | Befund | Beleg |
 |---|---|---|---|
@@ -407,6 +408,7 @@ weitere Befunde; alle sind behoben.
 | R2-26 | mittel | Ein Mangel oberhalb des vertrauten Zertifikats macht gültige Zertifikate ungültig | beobachtet |
 | R2-27 | niedrig | netstandard2.1: Beide Seiten rufen den Aussteller des eigenen Zertifikats aus dem Netz ab | beobachtet |
 | R2-28 | niedrig | Windows: Eine als kritisch markierte Rollen-Erweiterung wird abgelehnt | beobachtet |
+| R2-29 | niedrig | Synchroner Betrieb: Nach jedem Start verarbeitet der Server einmal Anfragen ohne `Update()` | beobachtet |
 
 ### R2-25 Windows: Prüfung des Servernamens
 
@@ -473,6 +475,23 @@ Die Ausnahme für die Rollen-Erweiterung aus R2-20 ließ nur die erste Meldung z
 die zweite Meldung keinen echten Fehler verdeckt, müssen sich Schlüsselverwendung, erweiterte
 Schlüsselverwendung und Basic Constraints des Zertifikats lesen lassen.
 
+### R2-29 Synchroner Betrieb: Verarbeitung ohne `Update()`
+
+Im synchronen Betrieb (`isAsynchronous: false`) soll der Server Anfragen nur verarbeiten, wenn
+die Anwendung `Update()` aufruft; dazwischen greift sie selbst ohne Sperre auf die Register zu.
+Jeder Start beginnt mit einem Stopp, und der Stopp ließ das Signal gesetzt, auf das die
+Verarbeitung wartet. Die neue Verarbeitung lief deshalb sofort einmal durch. Meist war noch keine
+Anfrage da; traf eine in diesem Fenster ein, wurde sie zu einem Zeitpunkt verarbeitet, den die
+Anwendung nicht gewählt hat. Betroffen: TCP- und RTU-Server, schon im ursprünglichen Projekt.
+
+Gefunden über den Test `SynchronousServer_DoesNotProcessTheRestOfARequest_WhenItsResponseCannotBeSent`,
+der auf zwei Kernen in 4 von 33 Läufen fehlschlug: Die Anfrage war schon beantwortet, bevor der
+Test `Update()` aufrief. Eine erste Vermutung (zu wenige Threads im Thread-Pool) wurde geprüft
+und verworfen: Mit 64 Mindest-Threads trat der Fehler weiter auf. Behoben: Das Signal wird beim
+Start zurückgesetzt. Tests: `SynchronousTcpServer_ProcessesRequestsOnlyWhenUpdateIsCalled`,
+`SynchronousRtuServer_ProcessesRequestsOnlyWhenUpdateIsCalled`; ohne die Korrektur schlagen
+beide immer fehl.
+
 ### Verhalten von Windows, das die Bibliothek nicht ändert
 
 - **Eigenes Zertifikat:** Windows vervollständigt die Kette des Zertifikats, das eine Seite
@@ -493,9 +512,9 @@ Diese Punkte stehen im Leitfaden unter „Linux und Windows".
 
 | Umgebung | Unit | netstandard2.0 | netstandard2.1 | Ende-zu-Ende |
 |---|---|---|---|---|
-| Linux, .NET 10 (lokal) | 461 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
-| Linux, .NET 8 (CI) | 461 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
-| Windows Server 2022, .NET 8 (CI) | 457 bestanden, 5 übersprungen | 10 bestanden | 29 bestanden, 3 übersprungen | nicht ausgeführt |
+| Linux, .NET 10 (lokal) | 463 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
+| Linux, .NET 8 (CI) | 463 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
+| Windows Server 2022, .NET 8 (CI) | 459 bestanden, 5 übersprungen | 10 bestanden | 29 bestanden, 3 übersprungen | nicht ausgeführt |
 
 Unter Windows werden die Tests übersprungen, die in einem Handshake zählen, ob eine Seite einen
 Aussteller abruft (vier in der Unit-Suite, drei in der netstandard2.1-Suite): Dort ruft das
@@ -505,9 +524,11 @@ nichts abgerufen wird, prüft auf allen Plattformen `Validation_DoesNotFetchAnIs
 Der fünfte übersprungene Test der Unit-Suite ist der Lasttest, der überall nur auf Anforderung
 läuft.
 
-Zwei Tests hingen an festen Wartezeiten und schlugen in der CI je einmal fehl, ohne dass die
+Drei Tests hingen an festen Wartezeiten und schlugen in der CI je einmal fehl, ohne dass die
 Bibliothek falsch gehandelt hätte (`HandshakeThatFinishesAfterStop_IsNotServed`,
-`Log_ReportsExpiredSession`). Beide warten jetzt auf das Ereignis statt auf die Uhr.
+`Log_ReportsExpiredSession`, `Restart_DoesNotChangeTheNumberOfHandshakePlaces`). Sie warten
+jetzt auf das Ereignis statt auf die Uhr. Die Runner der CI haben 4 Kerne; lokal lassen sich
+solche Abhängigkeiten mit `taskset -c 0,1` vor `dotnet test` sichtbar machen.
 
 Der Docker-Harness `interop/` (Go-Implementierung `simonvetter/modbus` v1.6.4 mit Rollen,
 `pymodbus` 3.7.4, je als Server und als Client) lief am 2026-12-23 gegen den aktuellen Stand:

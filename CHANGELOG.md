@@ -5,9 +5,10 @@
   certificate authentication and certificate-role-based authorization (`ModbusTcpClient.Connect(...)`
   / `ModbusTcpServer.StartSecure(...)` with `ModbusTcpClientSecurityOptions` /
   `ModbusTcpServerSecurityOptions`). Available on `netstandard2.1` and `net8.0`.
-  Includes a bounded TLS handshake (`HandshakeTimeout`), opt-in strict server-name validation
-  (`ValidateServerName`), opt-in deny-by-default authorization (`DenyByDefault`), and opt-in
-  spec cipher-suite enforcement (`EnforceSpecCipherSuites`, net8.0/non-Windows).
+  Includes a bounded TLS handshake (`HandshakeTimeout`), validation of the server name
+  (`ValidateServerName`, on by default), deny-by-default authorization (`DenyByDefault`, on by
+  default), and opt-in spec cipher-suite enforcement (`EnforceSpecCipherSuites`,
+  net8.0/non-Windows). Every setting with its default: `doc/configuration.md`.
 
 - `RequestValidatorArgs` carries the certificate role and the certificate of the client
   (`Role`, `ClientCertificate`, `IsSecureConnection`), so that rights can be granted per role and
@@ -215,6 +216,10 @@
   asynchronous server.
 
 ### Bug fixes
+- Servers in synchronous operation (`isAsynchronous: false`): after every start the server
+  processed the waiting requests once without `Update()` having been called. A request that
+  arrived right after the start could be processed at a moment the application did not choose,
+  while it accessed the registers itself. Now only `Update()` processes requests.
 - RTU server: `IsConnected` was always false for a serial port passed to
   `Start(IModbusRtuSerialPort)` (fixed in the original project as #144 in v5.3.2).
 - Server: `StartSecure` with invalid options no longer leaves a listener behind that holds the port.

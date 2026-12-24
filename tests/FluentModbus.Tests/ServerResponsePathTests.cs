@@ -381,6 +381,83 @@ public class ServerResponsePathTests : IClassFixture<XUnitFixture>
         Assert.NotNull(RtuExchange(server, serialPort, 1, 3, 0, 0, 0, 1));
     }
 
+    // ----- synchronous operation: only Update() processes -----
+
+    private sealed class CountingTcpServer : ModbusTcpServer
+    {
+        private int _passes;
+
+        public CountingTcpServer() : base(isAsynchronous: false) { }
+
+        public int Passes => Volatile.Read(ref _passes);
+
+        protected override void ProcessRequests()
+        {
+            Interlocked.Increment(ref _passes);
+            base.ProcessRequests();
+        }
+    }
+
+    private sealed class CountingRtuServer : ModbusRtuServer
+    {
+        private int _passes;
+
+        public CountingRtuServer() : base(unitIdentifier: 1, isAsynchronous: false) { }
+
+        public int Passes => Volatile.Read(ref _passes);
+
+        protected override void ProcessRequests()
+        {
+            Interlocked.Increment(ref _passes);
+            base.ProcessRequests();
+        }
+    }
+
+    [Fact]
+    public void SynchronousTcpServer_ProcessesRequestsOnlyWhenUpdateIsCalled()
+    {
+        // A request that is there when the server starts must wait for Update() like any other:
+        // the application relies on its registers not being touched in between.
+        using var server = new CountingTcpServer();
+
+        server.Start(EndpointSource.GetNext());
+        Thread.Sleep(500);
+        Assert.Equal(0, server.Passes);
+
+        server.Update();
+        Assert.True(WaitUntil(() => server.Passes == 1, 5000));
+
+        // started again, with and without Stop()
+        server.Start(EndpointSource.GetNext());
+        Thread.Sleep(500);
+        Assert.Equal(1, server.Passes);
+
+        server.Stop();
+        server.Start(EndpointSource.GetNext());
+        Thread.Sleep(500);
+        Assert.Equal(1, server.Passes);
+
+        server.Update();
+        Assert.True(WaitUntil(() => server.Passes == 2, 5000));
+    }
+
+    [Fact]
+    public void SynchronousRtuServer_ProcessesRequestsOnlyWhenUpdateIsCalled()
+    {
+        using var server = new CountingRtuServer();
+
+        server.Start(new DuplexSerialPort());
+        Thread.Sleep(500);
+        Assert.Equal(0, server.Passes);
+
+        server.Update();
+        Assert.True(WaitUntil(() => server.Passes == 1, 5000));
+
+        server.Start(new DuplexSerialPort());
+        Thread.Sleep(500);
+        Assert.Equal(1, server.Passes);
+    }
+
     private static byte[]? RtuExchange(ModbusRtuServer server, DuplexSerialPort serialPort, params byte[] body)
     {
         serialPort.Send(RtuFrame(body));
