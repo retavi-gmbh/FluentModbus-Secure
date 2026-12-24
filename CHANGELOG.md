@@ -1,4 +1,4 @@
-## v6.0.0-preview.1 - unreleased
+## v6.0.0-preview.1 - 2026-12-24
 
 ### Features
 - Added support for **Modbus/TCP Security** (mbaps): TLS-secured Modbus TCP with mutual X.509
