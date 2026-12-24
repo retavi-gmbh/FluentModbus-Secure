@@ -584,10 +584,76 @@ Der Docker-Harness `interop/` (Go-Implementierung `simonvetter/modbus` v1.6.4 mi
 `pymodbus` 3.7.4, je als Server und als Client) lief am 2026-12-23 gegen den aktuellen Stand:
 alle vier Szenarien bestanden.
 
+## Nachtrag: geerbter Code, Windows 10 und simulierte Geräte
+
+Stand: 2026-12-24 · Basis: `dev` @ `e18cdaa` (veröffentlicht als 6.0.0-preview.1).
+
+Die beiden Runden oben hatten den neuen Sicherheitscode und die Angriffsfläche des Servers im
+Blick. Der aus FluentModbus 5.x übernommene Code war nur dort gelesen worden, wo ein Befund
+hinführte. Er wurde jetzt als Ganzes geprüft: Clients, Server-Kern, RTU, Datenzugriff und die
+übernommene Dokumentation, je von einem unabhängigen Leser, der jeden Punkt mit einem
+Probeprogramm gegen die laufende Bibliothek nachmessen sollte. Dazu kamen ein Lauf aller Suiten
+auf Windows 10 und ein Lauf gegen simulierte Geräte (`doc/testing.md`).
+
+Keiner der Befunde öffnet einen Weg an `Authorize` oder `RequestValidator` vorbei. G-12 ist der
+eine sicherheitsrelevante: Er steckt nicht im Code, sondern in den Beispielen, nach denen
+Anwender ihren Validator schreiben.
+
+| ID | Schwere | Befund | Stand |
+|---|---|---|---|
+| G-01 | hoch | Generische Schreibmethoden des Clients drehen bei `BigEndian` die Bytes im Array des Aufrufers um; das zweite Schreiben desselben Arrays sendet falsche Werte | behoben, Test |
+| G-02 | hoch | RTU-Server verliert nach einem einzelnen Störbyte oder nach Verkehr anderer Geräte am Bus den Rahmenanfang und antwortet erst nach einer Pause wieder, an einem belebten Bus gar nicht | behoben (Suche nach Länge und CRC), Test, Feldlauf |
+| G-03 | hoch | Synchroner Server: `Update()` kehrt zurück, bevor die Anfragen verarbeitet sind; die Anwendung greift danach ohne Lock auf Register zu, die gerade geschrieben werden | behoben (`Update()` verarbeitet selbst), Test |
+| G-04 | mittel | Client prüft keine Mengen: zu große Anfragen gehen hinaus, bei den generischen Methoden mit abgeschnittener Menge, sodass weniger Register zurückkommen als verlangt | behoben, Test |
+| G-05 | mittel | RTU-Client hält die Sendepause von 3,5 Zeichen nicht ein und wartet nach einem Broadcast nicht | behoben, Test gegen einen Schein-Port; an einer echten Leitung nicht gemessen |
+| G-06 | mittel | RTU-Client dreht bei einem Port, der am Timeout 0 Bytes liefert, endlos bei voller Prozessorlast | behoben, Test |
+| G-07 | mittel | `Stop()`/`Dispose()` aus einem Ereignis, dem Validator oder unter `Lock` blockiert 10 s oder dauerhaft | behoben, Test |
+| G-08 | mittel | Letzte Adresse 65535 nicht erreichbar (Bereichsprüfung um eins daneben) | behoben, Test |
+| G-09 | mittel | RTU-Server: erneutes `Start` lässt die alte Empfangsschleife laufen; ihr Wächter kann den neuen Start beenden | behoben, Test |
+| G-10 | mittel | RTU-Server: Ausfall des seriellen Ports bleibt unsichtbar; ein Port, der 0 Bytes liefert, lastet einen Prozessor aus | behoben, Test |
+| G-11 | mittel | RTU-Server ignoriert Broadcasts (Unit 0) | behoben, Test, Feldlauf |
+| G-12 | mittel | Validator-Beispiele der Dokumentation prüfen nur die Startadresse; ein danach geschriebener Validator lässt bis zu 124 Register hinter dem erlaubten Bereich zu | Beispiele und Text berichtigt, Hinweis im Changelog |
+| G-13 | niedrig | `Marshal.SizeOf` statt Größe im Speicher: `bool` und `char` falsch bemessen, Enums abgelehnt | behoben, Test |
+| G-14 | niedrig | `Dispose()` wirkt bei Clients und Servern nur einmal | behoben, Test |
+| G-15 | niedrig | Reihenfolge der Serverprüfungen: Validator vor den eigenen Prüfungen, Adresse vor Menge | behoben, Test |
+| G-16 | niedrig | Änderungsereignisse mit leerer Liste; `Start(TcpClient)` ohne Leerlauf-Abbau; `ConnectionTimeout` unendlich schließt sofort; FC23 lässt 123 statt 121 Register zu; Port 65536 angenommen; Verbindungsfehler als `AggregateException` | behoben, Tests |
+| G-17 | niedrig | Viele Beispiele der Einführung und der Beispielseiten übersetzen nicht; synchroner Betrieb mit falschem Konstruktorargument beschrieben | berichtigt |
+
+Aus dem Windows-10-Lauf:
+
+| ID | Befund | Stand |
+|---|---|---|
+| W-01 | `EnforceSpecCipherSuites` war unter Windows wirkungslos; ein Server mit dieser Einstellung beantwortete eine Anfrage über eine CBC-Suite | behoben: Prüfung der ausgehandelten Suite nach dem Handshake, E2E-Test läuft auf Windows |
+| W-02 | Windows 10 hat kein TLS 1.3 | dokumentiert; Tests, die es brauchen, werden dort übersprungen |
+| W-03 | Windows ergänzt eine unvollständige Kette der Gegenseite aus seinem Speicher für Zwischenzertifikate, in den .NET jedes gesendete Zwischenzertifikat kopiert. Ein Client ohne mitgesendete Kette wird dadurch angenommen, wenn das Zwischenzertifikat auf der Maschine schon einmal vorkam. Nachgemessen: Der Test besteht allein und scheitert nach einem Test, der die Kette gesendet hat. Die Kette muss weiterhin bei einer vertrauten Wurzel enden; an der Vertrauensentscheidung ändert das nichts | dokumentiert (Konfigurationsreferenz); die Tests räumen ihr Zwischenzertifikat vorher aus dem Speicher |
+| W-04 | Synchroner Server antwortete auf der Maschine mit zwei Prozessoren verspätet oder gar nicht (drei Tests) | Ursache war G-03; mit dem neuen `Update()` bestehen alle |
+
+Aus dem Lauf gegen simulierte Geräte: `pymodbus` beantwortet einen Broadcast mit einer
+Ausnahmeantwort. Der RTU-Client leerte seinen Eingangspuffer vor der Wartezeit statt danach und
+hielt diese Antwort für den Anfang der nächsten (Fehler in der Korrektur zu G-05, vor der
+Veröffentlichung gefunden und behoben, Test).
+
+Bekannt und offen:
+
+- Der Client erkennt eine Antwort nur am Anfang dessen, was er empfängt. Müll, der zwischen dem
+  Senden einer Anfrage und ihrer Antwort eintrifft, führt zu einem Timeout statt zu einer
+  Neusynchronisation, wie sie der Server jetzt hat.
+- RTU-Server an einem RS-485-Adapter, der das Gesendete zurückliefert (Echo): Die eigene Antwort
+  auf FC 5, 6, 15 und 16 hat die Form einer Anfrage und würde erneut ausgeführt. Bestand schon
+  vorher; solche Adapter müssen das Echo unterdrücken.
+- `AddUnit`/`RemoveUnit` sind nicht gegen laufende Anfragen gesichert (so dokumentiert).
+- Auf Big-Endian-Maschinen wird das Längenfeld des MBAP-Kopfs im TCP-Server falsch gelesen;
+  `SwitchEndianness` für einzelne `short`-Werte ebenso. Nicht behoben, nicht testbar hier.
+- Ein Verbund mit mehreren Feldern wird von den Byte-Reihenfolge-Methoden als Ganzes umgedreht
+  (dokumentiert). Kein Client-Modus für „Bytes nach Norm, Register vertauscht" (dokumentiert).
+- Unbekannte Funktionscodes in Stücken empfangen bekommen vom RTU-Server erst nach einer Pause
+  auf der Leitung ihre Ausnahmeantwort.
+
 ## Nicht geprüft
 
 - Die netstandard-Builds auf Laufzeiten vor .NET 8 und auf .NET Framework; macOS.
-- Windows nur in der CI (Windows Server 2022); die Ende-zu-Ende-Tests laufen dort nicht.
+- Windows: Windows Server 2022 in der CI und Windows 10 von Hand, seit dem Nachtrag jeweils
+  mit den Ende-zu-Ende-Tests. Windows 11 und eine serielle Schnittstelle unter Windows nicht.
 - `ModbusRtuClient` und `ModbusRtuOverTcpClient` (im Review; bei der Behebung von R2-02 und
   R2-17 wurden sie mit geprüft, an einem echten seriellen Port nur über ein Pseudo-Terminal).
 - Verhalten unter Last über die genannten Messungen hinaus.

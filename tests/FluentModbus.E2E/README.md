@@ -11,8 +11,8 @@ programs that are not this library:
 
 ## Requirements
 
-- `python3` with `pymodbus` 3.13 or later (`pip install --require-hashes -r tests/FluentModbus.E2E/requirements.txt` installs the version the CI uses)
-- `openssl` 3
+- Python with `pymodbus` 3.13 or later (`pip install --require-hashes -r tests/FluentModbus.E2E/requirements.txt` installs the version the CI uses). The interpreter is started as `python3`, on Windows as `python`; set `FLUENTMODBUS_E2E_PYTHON` to use another one.
+- `openssl` 3 or later on the path (on Windows for example the one that comes with Git for Windows)
 
 A test whose counterpart is missing is reported as skipped. Set `FLUENTMODBUS_E2E_REQUIRE_TOOLS=1`
 to make a missing counterpart fail the test instead; CI does this.

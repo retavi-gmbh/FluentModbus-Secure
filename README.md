@@ -7,8 +7,9 @@ over TLS with mutual X.509 authentication and roles from the client certificate,
 the Modbus Organization.
 
 This is a fork of [FluentModbus](https://github.com/Apollo3zehn/FluentModbus) by Apollo3zehn. The
-namespace and the assembly name are still `FluentModbus`, so existing code compiles against it;
-some defaults differ, see [What differs from FluentModbus](#what-differs-from-fluentmodbus).
+namespace and the assembly name are still `FluentModbus`, so existing code compiles against it
+with one exception (the request validator of the server); some defaults differ, see
+[What differs from FluentModbus](#what-differs-from-fluentmodbus).
 
 ```
 dotnet add package FluentModbus.Secure --prerelease
@@ -103,7 +104,21 @@ client checks the name in the server certificate. The role is the X.509 extensio
 
 ## What differs from FluentModbus
 
-Code written for FluentModbus compiles. These defaults and behaviours are different:
+Code written for FluentModbus 5.x compiles, with one exception: `RequestValidator` of the server
+takes one argument now. (The change comes from the development branch of the original project,
+on which this fork is based.)
+
+```csharp
+// FluentModbus 5.x
+server.RequestValidator = (unitIdentifier, functionCode, address, quantity) => ModbusExceptionCode.OK;
+
+// FluentModbus.Secure
+server.RequestValidator = args => ModbusExceptionCode.OK;   // args.UnitIdentifier, args.FunctionCode, args.Address, args.QuantityOfRegisters, ...
+```
+
+The public API of both packages was compared by program (5.3.2 against 6.0.0-preview.1), and the
+tests of an application written for 5.3.2 pass after this one change. These defaults and
+behaviours are different:
 
 - **Client timeouts.** `ReadTimeout` and `WriteTimeout` of the TCP clients default to 5 seconds
   instead of infinite.
@@ -119,6 +134,20 @@ Code written for FluentModbus compiles. These defaults and behaviours are differ
   that do not fit are answered with an exception response.
 - **`RequestValidatorArgs`** has additional members (`AccessType`, `Role`, `ClientCertificate`,
   `IsSecureConnection`); function code 23 is validated once for the read and once for the write.
+
+In the source after 6.0.0-preview.1 (part of the next version):
+
+- **The clients check a request before they send it.** A quantity the protocol does not allow
+  (for example more than 125 registers in one read) throws an `ArgumentOutOfRangeException`
+  instead of going to the device, and the generic write methods no longer change the array they
+  are given.
+- **Synchronous servers.** `Update()` processes the pending requests itself, on the calling
+  thread, instead of waking up a background thread.
+- **Request validator.** It is called after the checks of the server, with well-formed requests
+  only, and the change events are raised only when a value changed.
+- **RTU.** The client keeps the silent interval between two frames and waits after a broadcast
+  (`BroadcastTurnaroundDelay`); the server executes broadcasts and finds its requests on a line
+  it shares with other devices.
 
 The complete list is in the [changelog](https://github.com/retavi-gmbh/FluentModbus-Secure/blob/dev/CHANGELOG.md).
 

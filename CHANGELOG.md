@@ -1,3 +1,112 @@
+## vNext - xxxx-xx-xx
+
+The code taken over from FluentModbus 5.x was reviewed (clients, servers, RTU, data access,
+documentation), and the library was run against simulated devices and on Windows 10. What that
+found is fixed here. Each entry says what an application notices.
+
+### Changed behaviour
+- **Clients check a request before they send it.** A quantity a request of that kind cannot
+  carry (more than 125 registers or 2000 coils in a read, 123 registers or 1968 coils in a
+  write, 121 written registers in function code 23, or none at all), an address or a unit
+  identifier out of range, or a value with an odd number of bytes throws an
+  `ArgumentOutOfRangeException`, and nothing is sent. Before, the request went out; depending on
+  the device the application got a `ModbusException` with exception code 3, or - for the
+  generic methods with large counts - data for fewer registers than it had asked for, because
+  the quantity or the byte count was cut to its low bits.
+- **Synchronous servers** (`isAsynchronous: false`): `Update()` processes the requests that have
+  arrived on the thread that calls it and returns when it is done. Before, it only woke up a
+  background thread: the request was processed at some time after `Update()` had returned, while
+  the application was accessing the registers again without a lock - which is the one thing this
+  mode exists to prevent. Events are now raised on the thread that calls `Update()`.
+- **Order of the server's checks**: quantity (exception code 3), then address range (2), then
+  the `RequestValidator`. Before, the validator was called first, with requests whose quantity
+  was 0 or beyond the limits, and a request with both a bad quantity and a bad address was
+  answered with code 2. The documentation already described the new order.
+- `RegistersChanged` and `CoilsChanged` are not raised with an empty list any more when a write
+  changed nothing.
+- **RTU server, broadcast**: a write request to unit identifier 0 is executed for every unit of
+  the server and not answered. Before, it was ignored (unless the server had a unit 0, in which
+  case it was answered, which collides with the answers of the other devices).
+- **RTU server, port failure**: when the serial port fails, the server closes it, logs a warning
+  and reports `IsConnected == false`. Before, it kept retrying silently once per read timeout.
+- **RTU client, timing**: the client keeps the silent interval of 3.5 character times between
+  two frames and gives the devices `BroadcastTurnaroundDelay` (new, 100 ms) after a broadcast.
+  For a port passed to `Initialize`, set `BaudRate` to the speed of the line. A sequence of
+  requests is slower by the silent interval per request (4 ms at 9600 baud).
+- `Connect` of the TCP clients throws a `SocketException` when the connection is refused (before:
+  an `AggregateException` around it) and a `TimeoutException` when `ConnectTimeout` runs out
+  (before: an exception with a message only).
+- Invalid arguments of the clients are reported as `ArgumentOutOfRangeException` naming the
+  parameter (before partly `Exception` or `ArgumentException` with the message in the wrong
+  place).
+- Modbus/TCP Security, Windows: `EnforceSpecCipherSuites` is effective. Windows cannot be told
+  which suites to offer, so the library closes a connection that was negotiated with another
+  suite right after the handshake. Before, the setting was ignored on Windows.
+
+### Bug fixes
+- Clients: the generic write methods (`WriteMultipleRegisters<T>`,
+  `ReadWriteMultipleRegisters<TRead, TWrite>`) reversed the bytes **in the array of the caller**
+  when the client was connected with `ModbusEndianness.BigEndian` on a little-endian machine.
+  Writing the same array twice sent wrong values the second time. The array stays as it is now.
+- Clients: the generic methods took the size of `T` from the marshaller instead of from memory.
+  `bool` (4 instead of 1) and `char` (1 instead of 2) were sized wrongly, and enums were refused.
+- Clients: `Dispose()` did nothing the second time. A client that was disposed of, connected
+  again and disposed of again kept its connection (or its serial port) open.
+- TCP clients: an endpoint with port 65536 was accepted.
+- RTU client: a serial port that returned 0 bytes instead of throwing at its read timeout made
+  the request spin at full processor load without an end. The request ends with a
+  `TimeoutException`.
+- RTU client: what arrived on the line while the client was waiting (for example the answer of
+  a device to a broadcast) is discarded before the next request, and no longer taken as the
+  start of its response.
+- RTU server: after a single stray byte, or after traffic between the master and other devices
+  on the same bus, the server did not find the start of a request any more until the line had
+  been quiet for a read timeout; on a busy bus it could stay deaf for good. It now looks for a
+  request by length and CRC, drops what cannot be one byte by byte, and keeps what follows a
+  request in the same read.
+- RTU server: `Start` on a server that was running left the previous receive loop alive on the
+  old port, and its watchdog could stop the new one.
+- Servers: the last address 65535 could not be read or written (the range check was off by
+  one).
+- Servers: `Stop()` or `Dispose()` called in an event handler, in the `RequestValidator` or
+  inside `lock (server.Lock)` blocked for 10 seconds or for good.
+- Servers: `Dispose()` did nothing the second time; a server that was disposed of, started again
+  and disposed of again kept running.
+- Servers: function code 23 accepted 123 registers in its write part; the specification allows
+  121.
+- TCP server: `ConnectionTimeout = Timeout.InfiniteTimeSpan` closed every connection at once
+  instead of keeping it.
+- TCP server: a connection handed over with `Start(TcpClient)` was never closed for inactivity.
+- The synchronous server could answer slowly or not at all under load on machines with few
+  processors (seen on Windows with two); with the new `Update()` the cause is gone.
+
+### Compatibility with FluentModbus 5.x
+- The public API of FluentModbus 5.3.2 and of this package was compared by program. One member
+  differs in a way that breaks existing source code: `ModbusServer.RequestValidator` is a
+  `Func<RequestValidatorArgs, ModbusExceptionCode>` (5.x: four arguments). The change comes from
+  the development branch of the original project and was not listed here before.
+- `ModbusServer` has the protected constructor with one argument again, for classes derived
+  from it.
+
+### Documentation
+- The request validator examples checked only the start address of a request. A validator
+  written after them let a request through that started inside the allowed range and read or
+  wrote up to 124 registers beyond it. The examples check the whole range now, and the text says
+  why. **If you wrote a validator after the old examples, check it.**
+- The introduction and the samples were compiled and corrected: several snippets did not
+  compile, the synchronous mode was described with the wrong constructor argument, and the
+  example of the synchronous mode accessed the registers without saying when that is safe.
+- New in the configuration reference: what the clients check, the timing of the RTU client,
+  how the RTU server finds a request, broadcast, and what differs on Windows (TLS 1.3 only from
+  Windows 11 and Windows Server 2022 on; intermediate certificates Windows finds in its store).
+
+### Tests
+- The end-to-end tests run on Windows, also in CI (the Python interpreter is called `python`
+  there; `FLUENTMODBUS_E2E_PYTHON` names another one).
+- All suites were run on Windows 10 22H2 in addition to the CI platforms.
+- New test classes for the findings above: `ClientRequestTests`, `ServerRequestTests`.
+- Field run against simulated devices, see `doc/testing.md`.
+
 ## v6.0.0-preview.1 - 2026-12-24
 
 ### Features

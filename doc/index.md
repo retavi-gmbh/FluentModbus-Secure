@@ -6,7 +6,7 @@
 > [configuration reference](configuration.md)). Modbus/TCP Security has its own
 > [guide](secure-modbus-guide.md).
 
-FluentModbus is a .NET Standard library (2.0 and 2.1) that provides Modbus TCP/RTU server and client implementations for easy process data exchange. Both, the server and the client, implement class 0, class 1 and class 2 (partially) functions of the [specification](https://www.modbus.org/modbus-specifications). Namely, these are:
+FluentModbus is a .NET library (.NET Standard 2.0 and 2.1, .NET 8) that provides Modbus TCP/RTU server and client implementations for easy process data exchange. Both, the server and the client, implement class 0, class 1 and class 2 (partially) functions of the [specification](https://www.modbus.org/modbus-specifications). Namely, these are:
 
 **Class 0**
 * FC03: ReadHoldingRegisters
@@ -84,6 +84,8 @@ Once you have an instance, connect using a free COM port:
 client.Connect("COM1");
 ```
 
+On a serial line two frames must be separated by a silent interval of 3.5 character times. The client keeps it: it derives the time from `BaudRate` (so set the baud rate of the line also when you hand over a serial port of your own with `Initialize`) and waits before a request if the previous frame ended more recently. After a broadcast (unit identifier 0), which no device answers, it additionally gives the devices the time `BroadcastTurnaroundDelay` (default 100 ms) before the next request.
+
 ## Little-Endian vs. Big-Endian
 The Modbus specs define a big-endian data layout, i.e. the most significant byte is sent first. Opposed to this, most modern systems have little-endian memory layout. This requires to convert the data from one layout into the other whenever a Modbus register is access. Additionally, there are also Modbus servers around that work with little-endian data.
 
@@ -97,9 +99,9 @@ var client = new ModbusRtuClient(...);
 client.Connect(..., ModbusEndianness.BigEndian);
 ```
 
-When you are explicitly specifying the endianness of the data layout in the constructor, the library will correctly handle the data conversion for you.
+When you explicitly specify the endianness of the data layout in `Connect()`, the library correctly handles the data conversion for you.
 
-By default, this library expects little-endian data for compatibility reasons.
+By default, this library expects little-endian data for compatibility reasons. Little-endian here means the whole value, the two bytes within a register included: with the default, a device that follows the specification returns `0x1234` as `0x3412`. For such a device use `ModbusEndianness.BigEndian`. The client has no setting for devices that send the bytes of a register in the order of the specification but the registers of a 32-bit value in reverse order; read the registers as `ushort` and put the value together yourself in that case.
 
 ## A few words to ```Span<T>```
 
@@ -122,6 +124,8 @@ The data remain unchanged during all of these calls. _Only the interpretation ch
 ```cs
 float[] floatArray = floatSpan.ToArray();
 ```
+
+The `Span<T>` (or `Memory<T>`) a read method returns is a view of the buffer of the client. It is valid until the next request on this client or until the client is disconnected; after that the same memory holds something else. Copy the data with `ToArray()` if you need it for longer.
 
 ## Read data
 
@@ -156,7 +160,7 @@ Console.WriteLine($"Last value is {lastValue}");
 If you want to keep the data for later use or you want to use the Modbus client in asynchronous methods, convert the ```Span<T>``` into a normal array with ```ToArray()```:
 
 ```cs
-async byte[] DoAsync()
+async Task<float[]> DoAsync()
 {
     var client = new ModbusTcpClient();
     client.Connect(...);
@@ -202,7 +206,7 @@ var startingAddress = 0;
 var registerAddress = 0;
 var quantity = 10;
 
-var shortData = new short[] { 4263 };
+short shortData = 4263;
 client.WriteSingleRegister(unitIdentifier, registerAddress, shortData);
 
 // read back from server to prove correctness
@@ -210,7 +214,7 @@ var shortDataResult = client.ReadHoldingRegisters<short>(unitIdentifier, startin
 Console.WriteLine(shortDataResult[0]); // should print '4263'
 ```
 
-> **Note**: The Modbus protocol defines a basic register size of 2 bytes. Thus, the write methods require input values (or arrays) with even number of bytes (2, 4, 6, ...). This means that a call to ```client.WriteSingleRegister(0, 0, new byte { 1 })``` will not work, but ```client.WriteSingleRegister(0, 0, new short { 1 })``` will do. Since the client validates all your inputs (and so the server does), you will get notified if anything is wrong.
+> **Note**: The Modbus protocol defines a basic register size of 2 bytes. Thus, the write methods require input values (or arrays) with even number of bytes (2, 4, 6, ...). This means that a call to ```client.WriteMultipleRegisters(0, 0, new byte[] { 1 })``` will not work, but ```client.WriteMultipleRegisters(0, 0, new short[] { 1 })``` will do. The client checks a request before it sends it: an odd number of bytes, an address or unit identifier out of range, or more values than a request can carry (125 registers or 2000 coils for a read, 123 registers or 1968 coils for a write, 121 registers for the write part of FC23) throws an `ArgumentOutOfRangeException`, and nothing is sent. The array you pass to a write method is not changed.
 
 If you want to write `float` values, the procedure is the same as shown previously using the generic overload:
 
@@ -261,13 +265,13 @@ server.Start();
 
 while (!cts.IsCancellationRequested)
 {
-    var registers = server.GetHoldingRegisters();
-
     // lock is required to synchronize buffer access between
     // this application and one or more Modbus clients
     lock (server.Lock)
     {
+        var registers = server.GetHoldingRegisters();
         var value = random.Next(0, 100);
+
         registers.SetLittleEndian<int>(address: 0, value);
     }
 
@@ -280,7 +284,7 @@ server.Dispose();
 
 ### Option 2 (synchronous operation)
 
-The second mode is the _synchronous_ mode, which is useful for advanced scenarios, where a lock mechanism is undesirable. In this mode, the hosting application is responsible to trigger the data update method (```server.Update()```) regularly:
+The second mode is the _synchronous_ mode, which is useful for advanced scenarios, where a lock mechanism is undesirable. In this mode, the hosting application is responsible to call the method that serves the client requests (```server.Update()```) regularly:
 
 ```cs
 var cts = new CancellationTokenSource();
@@ -291,17 +295,19 @@ server.Start();
 
 while (!cts.IsCancellationRequested)
 {
-    var registers = server.GetHoldingRegisters();
     var value = random.Next(0, 100);
 
-    registers.SetLittleEndian<int>(address: 0, value);
+    // no request is processed while the application is here
+    server.GetHoldingRegisters().SetLittleEndian<int>(address: 0, value);
+
+    // serves the requests that have arrived, on this thread
     server.Update();
 
     await Task.Delay(TimeSpan.FromMilliseconds(100));
 }
 ```
 
-Note that in the second example, the ```Task.Delay()``` period is much lower. Since we want coordinated access between the application and the clients _without_ locks, we need to ensure that at certain points in time, the application is safe to access the buffers. This is the case when the ```IsReady``` propery is ```true``` (when all client requests have been served). After the application finished manipulating the server data, it triggers the server to serve all accumulated client requests (via the ```Update()``` method). Finally, the process repeats.
+Note that in the second example, the ```Task.Delay()``` period is much lower: a client waits for its response until the next call of ```Update()```. That method processes all requests that have arrived, on the thread that calls it, and returns when it is done; the events of the server are raised on this thread, too. Between two calls no request touches the buffers, so the thread that calls ```Update()``` can access them without a lock. Any other thread of the application still needs ```lock (server.Lock)```. Only the sending of the responses and the receiving of the next requests happen in the background.
 
 ## Modbus RTU server
 
@@ -327,6 +333,8 @@ The `ModbusRtuServer` also supports multiple unit identifiers, just use the corr
 
 As for the TCP server, there are two options to operate the server (synchronous and asynchronous). See above for details.
 
+A serial port does not show the silence that separates two frames. The server therefore recognizes a request by the length its function code implies and by its CRC, and it skips everything else on the line (noise, requests to other devices and their responses) until it finds a request again. A write request to unit identifier 0 is a broadcast: the server executes it for each of its units and does not answer. If the serial port fails, the server closes it, logs a warning and reports `IsConnected == false`; start it again to go on.
+
 ## Events
 
 In case you need notifications on data change, enable the event system and then subscribe to the event:
@@ -339,9 +347,11 @@ using var server = new ModbusTcpServer(...)
     EnableRaisingEvents = true
 };
 
-server.RegistersChanged += (sender, registerAddresses) => { ... };
-server.CoilsChanged += (sender, coilAddresses) => { ... };
+server.RegistersChanged += (sender, e) => { /* e.UnitIdentifier, e.Registers */ };
+server.CoilsChanged += (sender, e) => { /* e.UnitIdentifier, e.Coils */ };
 ```
+
+An event names the addresses whose value has changed; a write that changes nothing raises no event (set `AlwaysRaiseChangedEvent` to be told about every write). The handler runs on the thread that processes the request and under the lock of the server - in synchronous operation that is the thread that calls `Update()`. The client gets its response when the handler has returned, so do not do anything lengthy there. The server may be stopped or disposed of in a handler.
 
 ## Input and Holding registers
 As written above in the client section, the Modbus specs define a big-endian data layout, i.e. the most significant byte is sent first. Opposed to this, most modern systems have little-endian memory layout. This requires to convert the data from one layout into the other whenever a Modbus register is access. Additionally, there are also Modbus servers around that work with little-endian data.
@@ -379,9 +389,9 @@ void registers.SetBigEndian<T>(...);
 void registers.SetLittleEndian<T>(...);
 void registers.SetMidLittleEndian<T>(...);
 
-Span<short> registers.GetBigEndian<T>(...);
-Span<short> registers.GetLittleEndian<T>(...);
-Span<short> registers.GetMidLittleEndian<T>(...);
+T registers.GetBigEndian<T>(...);
+T registers.GetLittleEndian<T>(...);
+T registers.GetMidLittleEndian<T>(...);
 ```
 
 ## Coils and Discrete Inputs
@@ -397,12 +407,12 @@ coils.Set(address: 1, value: true);
 var value = coils.Get(address: 1); // should return 'true'
 
 // Unset bit
-coils.Set(address: 2, value: false);
-var value = coils.Get(address: 1); // should return 'false'
+coils.Set(address: 1, value: false);
+value = coils.Get(address: 1); // should return 'false'
 
 // Toggle bit
-coils.Toggle(address: 2, value: false);
-var value = coils.Get(address: 1); // should return 'true'
+coils.Toggle(address: 1);
+value = coils.Get(address: 1); // should return 'true'
 ```
 
 ## Frame validation
@@ -417,7 +427,9 @@ var server = new ModbusTcpServer()
         if (args.FunctionCode == ModbusFunctionCode.WriteSingleRegister)
             return ModbusExceptionCode.IllegalFunction;
 
-        else if (args.Address < 5 || args.Address > 15)
+        // the whole range of the request: it starts at 'Address' and
+        // covers 'QuantityOfRegisters' registers (or coils)
+        else if (args.Address < 5 || args.Address + args.QuantityOfRegisters - 1 > 15)
             return ModbusExceptionCode.IllegalDataAddress;
 
         else
@@ -425,6 +437,8 @@ var server = new ModbusTcpServer()
     }
 };
 ```
+
+> **Note:** Check the end of the range and not only its start. A validator that looks at `args.Address` alone lets a request through that starts inside the allowed range and reads or writes far beyond it. The validator is called after the checks of the server itself, so the quantity is at least 1 and the range lies within the address space. For FC23 it is called twice, once for the read part and once for the write part (`args.AccessType`).
 
 See a full example in the [sample](samples/modbus_validator.md) section.
 

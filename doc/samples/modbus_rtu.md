@@ -1,11 +1,11 @@
 # Modbus RTU
 
-The following sample show how a ModbusRTU [server](xref:FluentModbus.ModbusRtuServer) and [client](xref:FluentModbus.ModbusRtuClient) can interact with each other. The full sample is located [here](https://github.com/Apollo3zehn/FluentModbus/blob/master/sample/SampleServerClientRtu/Program.cs).
+The following sample show how a ModbusRTU [server](xref:FluentModbus.ModbusRtuServer) and [client](xref:FluentModbus.ModbusRtuClient) can interact with each other. The full sample is located [here](https://github.com/retavi-gmbh/FluentModbus-Secure/blob/dev/sample/SampleServerClientRtu/Program.cs).
 
 ## Notes
 
 > [!NOTE]
-> In this sample, the server runs in ```asynchronous``` mode, i.e. the client request is answered immediately. Since this can potentially slow down the server when there are too many requests within short time, there is also the ```synchronous``` operating mode, which can be opted-in via ```new ModbusRtuServer(isAsynchronous: true)```. When you do so, the accumulated client requests are processed with a call to ```server.Update()```. See the [introduction](../index.md) for a short sample.
+> In this sample, the server runs in ```asynchronous``` mode, i.e. the client request is answered immediately. There is also the ```synchronous``` operating mode, which can be opted-in via ```new ModbusRtuServer(unitIdentifier: 1, isAsynchronous: false)```. When you do so, the client requests that have arrived are processed by each call of ```server.Update()```, on the thread that calls it. See the [introduction](../index.md) for a short sample.
 
 ## Setup
 
@@ -139,7 +139,7 @@ static void DoServerWork(ModbusRtuServer server)
 
         /* get buffer in standard form (Span<short>) */
         var registers = server.GetHoldingRegisters();
-        registers.SetLittleEndian<int>(startingAddress: 5, random.Next());
+        registers.SetLittleEndian<int>(address: 5, random.Next());
 
     // Option B: high performance version, less flexibility
 
@@ -163,7 +163,7 @@ static void DoServerWork(ModbusRtuServer server)
 When the client is started, the method below is executed only once. After that, the client stops and the user is prompted to enter any key to finish the program.
 
 > [!NOTE]
-> All data is returned as ```Span<T>```, which has great advantages but also some limitations as described in the repository's README. If you run into these limitations, simply call ```ToArray()``` to copy the data into a standard .NET array (e.g. ```var newData = data.ToArray();```)
+> All data is returned as ```Span<T>```, which has great advantages but also some limitations as described in the [introduction](../index.md). If you run into these limitations, simply call ```ToArray()``` to copy the data into a standard .NET array (e.g. ```var newData = data.ToArray();```)
 
 > [!NOTE]
 > Remember to always use the correct unit identifier (here: ```0x01```), which was assigned to the server when it was instantiated.
