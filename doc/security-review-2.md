@@ -493,7 +493,7 @@ Diese Punkte stehen im Leitfaden unter „Linux und Windows".
 
 | Umgebung | Unit | netstandard2.0 | netstandard2.1 | Ende-zu-Ende |
 |---|---|---|---|---|
-| Linux, .NET 10 (lokal) | 461 bestanden, 1 übersprungen | 10 bestanden | 31 bestanden | 52 bestanden |
+| Linux, .NET 10 (lokal) | 461 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
 | Linux, .NET 8 (CI) | CI_LINUX |
 | Windows Server 2022, .NET 8 (CI) | CI_WINDOWS |
 

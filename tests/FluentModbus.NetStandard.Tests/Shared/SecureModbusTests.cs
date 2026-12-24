@@ -337,7 +337,7 @@ public class SecureModbusTests : IDisposable
         public void Dispose() => _listener.Stop();
     }
 
-    [Fact]
+    [FactExceptOnWindows("On Windows the side that presents the certificate fetches its issuer itself, so a test with both sides on one machine cannot tell who asked; see Validation_DoesNotFetchAnIssuerCertificate.")]
     public void Server_DoesNotFetchAnIssuerCertificateFromTheAddressInAClientCertificate()
     {
         // Arrange: a CA the server has never seen issues the certificate through an intermediate
@@ -370,6 +370,38 @@ public class SecureModbusTests : IDisposable
     }
 
     [Fact]
+    public void Validation_DoesNotFetchAnIssuerCertificate()
+    {
+        // the two chains a handshake builds for a peer certificate, without a handshake around
+        // them: the one of the library and the one of SslStream
+        using var address = new CountingListener();
+        using var unknownCa = TestPki.CreateRootCa("unknown CA");
+        using var hiddenIntermediate = TestPki.CreateIntermediateCa(unknownCa, "hidden intermediate");
+
+        using var stranger = TestPki.Issue(hiddenIntermediate, new CertificateSpec
+        {
+            CommonName = "stranger",
+            ExtendedKeyUsages = new[] { CertificateSpec.ClientAuth },
+            Role = "operator",
+            ExtraExtensions = new[] { address.IssuerAddress() }
+        });
+
+        // Act
+        var outcome = new ModbusTls.ValidationOutcome();
+        var callback = ModbusTls.BuildValidationCallback(ServerOptions(), requiredName: null, allowNoCertificate: false, ModbusTls.ClientAuthenticationOid, outcome)!;
+        var accepted = callback(this, stranger, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors);
+
+        using var transportChain = new X509Chain { ChainPolicy = ModbusTls.CreateTransportChainPolicy(ServerOptions(), hasBuiltInValidation: true) };
+        transportChain.Build(stranger);
+
+        Thread.Sleep(1500);
+
+        // Assert
+        Assert.False(accepted);
+        Assert.Equal(0, address.Connections);
+    }
+
+    [FactExceptOnWindows("On Windows the operating system completes the chain of the certificate a side presents and fetches a missing issuer itself; the library has no say in that.")]
     public void Client_DoesNotFetchTheIssuerOfItsOwnCertificate()
     {
         // Arrange: the client's certificate comes from an intermediate CA the application did
@@ -393,7 +425,7 @@ public class SecureModbusTests : IDisposable
         Assert.Equal(0, address.Connections);
     }
 
-    [Fact]
+    [FactExceptOnWindows("On Windows the operating system completes the chain of the certificate a side presents and fetches a missing issuer itself; the library has no say in that.")]
     public void Server_DoesNotFetchTheIssuerOfItsOwnCertificate()
     {
         using var address = new CountingListener();

@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\TestPki.cs" Link="Support\TestPki.cs" />
+    <Compile Include="..\Shared\FactExceptOnWindowsAttribute.cs" Link="Support\FactExceptOnWindowsAttribute.cs" />
   </ItemGroup>
 
   <ItemGroup>
