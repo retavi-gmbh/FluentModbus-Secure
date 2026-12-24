@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
@@ -275,7 +276,7 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
 
     // ----- nothing is fetched for a peer that has proven nothing -----
 
-    [Fact]
+    [FactExceptOnWindows("On Windows the side that presents the certificate fetches its issuer itself, so a test with both sides on one machine cannot tell who asked; see Validation_DoesNotFetchAnIssuerCertificate.")]
     public void Server_DoesNotFetchAnIssuerCertificateFromTheAddressInAClientCertificate()
     {
         // Arrange: a CA the server has never seen issues the certificate through an intermediate
@@ -307,7 +308,7 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
         Assert.Equal(0, http.Requests);
     }
 
-    [Fact]
+    [FactExceptOnWindows("On Windows the side that presents the certificate fetches its issuer itself, so a test with both sides on one machine cannot tell who asked; see Validation_DoesNotFetchAnIssuerCertificate.")]
     public void Client_DoesNotFetchAnIssuerCertificateFromTheAddressInAServerCertificate()
     {
         using var unknownCa = TestPki.CreateRootCa("unknown CA");
@@ -341,6 +342,41 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
     }
 
     [Fact]
+    public void Validation_DoesNotFetchAnIssuerCertificate()
+    {
+        // the two chains a handshake builds for a peer certificate, without a handshake around
+        // them: the one of the library and the one of SslStream
+        using var unknownCa = TestPki.CreateRootCa("unknown CA");
+        using var hiddenIntermediate = TestPki.CreateIntermediateCa(unknownCa, "hidden intermediate");
+
+        var aiaEndpoint = EndpointSource.GetNext();
+        using var http = new HttpStub(aiaEndpoint, body: null);
+
+        var aia = new X509AuthorityInformationAccessExtension(Array.Empty<string>(), new[] { $"http://127.0.0.1:{aiaEndpoint.Port}/issuer.cer" });
+
+        using var stranger = TestPki.Issue(hiddenIntermediate, new CertificateSpec
+        {
+            CommonName = "stranger",
+            ExtendedKeyUsages = new[] { CertificateSpec.ClientAuth },
+            Role = "operator",
+            ExtraExtensions = new X509Extension[] { aia }
+        });
+
+        // Act
+        var outcome = new ModbusTls.ValidationOutcome();
+        var accepted = ServerCallback(ServerOptions(), outcome)(this, stranger, null, SslPolicyErrors.RemoteCertificateChainErrors);
+
+        using var transportChain = new X509Chain { ChainPolicy = ModbusTls.CreateTransportChainPolicy(ServerOptions(), hasBuiltInValidation: true) };
+        transportChain.Build(stranger);
+
+        Thread.Sleep(1500);
+
+        // Assert
+        Assert.False(accepted);
+        Assert.Equal(0, http.Requests);
+    }
+
+    [FactExceptOnWindows("On Windows the operating system completes the chain of the certificate a side presents and fetches a missing issuer itself; the library has no say in that.")]
     public void Client_DoesNotFetchTheIssuerOfItsOwnCertificate()
     {
         // Arrange: the client's certificate comes from an intermediate CA the application did
@@ -368,7 +404,7 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
         Assert.Equal(0, http.Requests);
     }
 
-    [Fact]
+    [FactExceptOnWindows("On Windows the operating system completes the chain of the certificate a side presents and fetches a missing issuer itself; the library has no say in that.")]
     public void Server_DoesNotFetchTheIssuerOfItsOwnCertificate()
     {
         using var intermediate = TestPki.CreateIntermediateCa(_root);
@@ -651,6 +687,228 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
         Assert.False(IsServed(ServerOptions(), expired));
         Assert.False(IsServed(ServerOptions(), foreign));
         Assert.False(IsServed(ServerOptions(), serverOnly));
+
+        // an extension that cannot be read (Windows reports it the same way as the critical role)
+        using var unreadable = TestPki.Issue(_root, new CertificateSpec
+        {
+            CommonName = "unreadable",
+            ExtraExtensions = new[] { roleExtension, new X509Extension(new Oid("2.5.29.37"), new byte[] { 0x04, 0x01, 0xFF }, critical: false) }
+        });
+
+        Assert.False(IsAcceptedByTheServer(ServerOptions(), unreadable));
+    }
+
+    // ----- the decision does not depend on what the platform reports or remembers -----
+
+    private RemoteCertificateValidationCallback ServerCallback(ModbusTcpServerSecurityOptions options, ModbusTls.ValidationOutcome outcome)
+        => ModbusTls.BuildValidationCallback(options, requiredName: null, allowNoCertificate: false, ModbusTls.ClientAuthenticationOid, outcome)!;
+
+    /// <summary>The verdict of the server's validation for a certificate, without a handshake around it.</summary>
+    private bool IsAcceptedByTheServer(ModbusTcpServerSecurityOptions options, X509Certificate2 certificate, params X509Certificate2[] sentAlong)
+    {
+        using var transportChain = new X509Chain();
+        transportChain.ChainPolicy.ExtraStore.AddRange(sentAlong);
+
+        try
+        {
+            return ServerCallback(options, new ModbusTls.ValidationOutcome())(this, certificate, transportChain, SslPolicyErrors.RemoteCertificateChainErrors);
+        }
+        catch (CryptographicException)
+        {
+            // a certificate the platform cannot process ends the handshake as well
+            return false;
+        }
+    }
+
+    [Theory]
+    [InlineData("localhost", true)]
+    [InlineData("LOCALHOST", true)]
+    [InlineData("localhost.", true)]
+    [InlineData("plc-17.example", false)]
+    [InlineData("localhost.example", false)]
+    [InlineData("xlocalhost", false)]
+    [InlineData("192.0.2.1", false)]
+    public void Client_ComparesTheServerNameItself(string expectedName, bool isAccepted)
+    {
+        // Arrange: Windows does not report a name mismatch when the chain SslStream built has a
+        // more severe defect. The report then says "chain errors", whatever the name is.
+        var outcome = new ModbusTls.ValidationOutcome();
+        var callback = ModbusTls.BuildValidationCallback(ClientOptions(_clientCertificate), expectedName, allowNoCertificate: false, ModbusTls.ServerAuthenticationOid, outcome)!;
+
+        // Act
+        var accepted = callback(this, _serverCertificate, null, SslPolicyErrors.RemoteCertificateChainErrors);
+
+        // Assert
+        Assert.Equal(isAccepted, accepted);
+
+        if (!isAccepted)
+            Assert.Contains("name in the certificate", outcome.RejectionReason);
+    }
+
+    [Theory]
+    [InlineData("192.0.2.1", true)]
+    [InlineData("2001:db8::1", true)]
+    [InlineData("2001:db8:0:0:0:0:0:1", true)]
+    [InlineData("192.0.2.2", false)]
+    [InlineData("2001:db8::2", false)]
+    [InlineData("localhost", false)]
+    public void Client_ComparesTheServerAddressItself(string expectedAddress, bool isAccepted)
+    {
+        using var forAddresses = TestPki.Issue(_root, new CertificateSpec
+        {
+            CommonName = "plc",
+            ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth },
+            IpAddresses = new[] { IPAddress.Parse("192.0.2.1"), IPAddress.Parse("2001:db8::1") }
+        });
+
+        var outcome = new ModbusTls.ValidationOutcome();
+        var callback = ModbusTls.BuildValidationCallback(ClientOptions(_clientCertificate), expectedAddress, allowNoCertificate: false, ModbusTls.ServerAuthenticationOid, outcome)!;
+
+        Assert.Equal(isAccepted, callback(this, forAddresses, null, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
+    [Theory]
+    [InlineData("my_plc", true)]
+    [InlineData("MY_PLC", true)]
+    [InlineData("press.line-3.example", true)]
+    [InlineData("press.line-3.example.", true)]
+    [InlineData("m\u00FCnchen.example", true)]
+    [InlineData("xn--mnchen-3ya.example", true)]
+    [InlineData("line-3.example", false)]
+    [InlineData("a.press.line-3.example", false)]
+    [InlineData("my-plc", false)]
+    [InlineData("common-name-only", false)]
+    public void Client_NameComparison_HandlesWildcardsAndUnusualNames(string expectedName, bool isAccepted)
+    {
+        // the names a certificate is accepted for must stay the ones SslStream accepts
+        using var certificate = TestPki.Issue(_root, new CertificateSpec
+        {
+            CommonName = "common-name-only",
+            ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth },
+            DnsNames = new[] { "my_plc", "*.line-3.example", "xn--mnchen-3ya.example" }
+        });
+
+        var outcome = new ModbusTls.ValidationOutcome();
+        var callback = ModbusTls.BuildValidationCallback(ClientOptions(_clientCertificate), expectedName, allowNoCertificate: false, ModbusTls.ServerAuthenticationOid, outcome)!;
+
+        Assert.Equal(isAccepted, callback(this, certificate, null, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
+    [Fact]
+    public void Client_AcceptsTheSameNamesInAHandshake()
+    {
+        // the comparison of the library and the one of SslStream have to agree, or a certificate
+        // that is in order would be rejected
+        using var certificate = TestPki.Issue(_root, new CertificateSpec
+        {
+            CommonName = "common-name-only",
+            ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth },
+            DnsNames = new[] { "my_plc", "*.line-3.example", "xn--mnchen-3ya.example" }
+        });
+
+        var endpoint = EndpointSource.GetNext();
+
+        var serverOptions = ServerOptions();
+        serverOptions.Certificate = certificate;
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, serverOptions);
+
+        bool Served(string targetHost)
+        {
+            var clientOptions = ClientOptions(_clientCertificate);
+            clientOptions.TargetHost = targetHost;
+            return IsServed(endpoint, clientOptions);
+        }
+
+        Assert.True(Served("my_plc"));
+        Assert.True(Served("press.line-3.example"));
+        Assert.True(Served("press.line-3.example."));
+        Assert.True(Served("m\u00FCnchen.example"));
+        Assert.False(Served("a.press.line-3.example"));
+        Assert.False(Served("common-name-only"));
+    }
+
+    [Fact]
+    public void Client_RejectsAnotherName_AlsoWhenTheServerSendsACertificateWithTheNameOfTheCa()
+    {
+        // Arrange: the holder of a valid server certificate wants to pass as another device. It
+        // sends along a certificate that carries the name and the key identifier of the CA, which
+        // is what makes Windows drop the name mismatch from its report.
+        using var someCa = TestPki.CreateRootCa("Some CA");
+        using var impostor = TestPki.CreateImpostor(_root, issuer: someCa);
+
+        var serverOptions = ServerOptions();
+        serverOptions.IntermediateCertificates = Collection(impostor);
+
+        var endpoint = EndpointSource.GetNext();
+
+        using var server = new ModbusTcpServer();
+        server.StartSecure(endpoint, serverOptions);
+
+        var clientOptions = ClientOptions(_clientCertificate);
+        clientOptions.TargetHost = "plc-17.example";
+
+        // Act + Assert
+        Assert.False(IsServed(endpoint, clientOptions));
+    }
+
+    [Fact]
+    public void CertificateOfACaThatOnlyLooksLikeTheTrustedOne_IsRejected()
+    {
+        // Arrange: same name and key identifier as the trusted CA, but another key
+        using var impostor = TestPki.CreateImpostor(_root);
+        using var forged = TestPki.Issue(impostor, CertificateSpec.Client("forged", "operator"));
+
+        // Act + Assert: alone, and with the impostor certificate sent along
+        Assert.False(IsAcceptedByTheServer(ServerOptions(), forged));
+        Assert.False(IsAcceptedByTheServer(ServerOptions(), forged, impostor));
+        Assert.False(IsServed(ServerOptions(), forged));
+        Assert.False(IsServed(ServerOptions(), forged, intermediates: Collection(impostor)));
+    }
+
+    [Fact]
+    public void TrustedIntermediate_IsNotAffectedByACertificateThatPosesAsItsIssuer()
+    {
+        // Arrange: the server trusts the intermediate CA alone. A certificate with the name of
+        // its issuer is around - sent by the client or, on Windows, remembered from anyone who
+        // connected before - and the chain continues with it above the trusted certificate.
+        using var intermediate = TestPki.CreateIntermediateCa(_root);
+        using var client = TestPki.Issue(intermediate, CertificateSpec.Client("deep", "operator"));
+        using var impostorOfRoot = TestPki.CreateImpostor(_root);
+
+        var options = ServerOptions();
+        options.TrustedRootCertificates = Collection(intermediate);
+
+        // Act + Assert
+        Assert.True(IsAcceptedByTheServer(options, client));
+        Assert.True(IsAcceptedByTheServer(options, client, impostorOfRoot));
+
+        // below the trusted certificate every link still has to hold
+        using var impostorOfIntermediate = TestPki.CreateImpostor(intermediate);
+        using var forged = TestPki.Issue(impostorOfIntermediate, CertificateSpec.Client("forged", "operator"));
+
+        Assert.False(IsAcceptedByTheServer(options, forged));
+        Assert.False(IsAcceptedByTheServer(options, forged, impostorOfIntermediate));
+        Assert.False(IsAcceptedByTheServer(options, forged, impostorOfIntermediate, impostorOfRoot));
+    }
+
+    [Fact]
+    public void PinnedCertificate_IsNotAffectedByACertificateThatPosesAsItsIssuer()
+    {
+        using var pinned = TestPki.Issue(_root, CertificateSpec.Client("pinned", "operator"));
+        using var impostorOfRoot = TestPki.CreateImpostor(_root);
+
+        var options = new ModbusTcpServerSecurityOptions
+        {
+            Certificate = _serverCertificate,
+            TrustedPeerCertificates = Collection(pinned),
+            Authorize = _ => true
+        };
+
+        Assert.True(IsAcceptedByTheServer(options, pinned));
+        Assert.True(IsAcceptedByTheServer(options, pinned, impostorOfRoot));
+        Assert.False(IsAcceptedByTheServer(options, _clientCertificate, impostorOfRoot));
     }
 
     // ----- end of a session -----
@@ -687,6 +945,8 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
             Thread.Sleep(100);
 
         Assert.Equal(0, server.ConnectionCount);
-        Assert.NotEmpty(logger.OfEvent(ModbusSecurityEventIds.SessionExpired));
+
+        // the server writes the entry after it has closed the connection
+        Assert.NotEmpty(logger.WaitFor(ModbusSecurityEventIds.SessionExpired));
     }
 }

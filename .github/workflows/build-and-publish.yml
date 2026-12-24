@@ -179,7 +179,7 @@ jobs:
 
   publish_release:
 
-    needs: [build, test, release_gate]
+    needs: [build, test, test_windows, release_gate]
     name: Publish (NuGet)
     runs-on: ubuntu-24.04
 

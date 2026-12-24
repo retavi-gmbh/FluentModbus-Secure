@@ -14,8 +14,8 @@ namespace FluentModbus;
 /// </summary>
 internal static class ModbusTls
 {
-    private const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
-    private const string ClientAuthenticationOid = "1.3.6.1.5.5.7.3.2";
+    public const string ServerAuthenticationOid = "1.3.6.1.5.5.7.3.1";
+    public const string ClientAuthenticationOid = "1.3.6.1.5.5.7.3.2";
 
     // SslProtocols.Tls13 does not exist at compile time on netstandard2.1; the value is the same.
     private const SslProtocols Tls13 = (SslProtocols)12288;
@@ -134,13 +134,13 @@ internal static class ModbusTls
     /// <see langword="null"/> is returned so the operating system's default validation applies.
     /// </summary>
     /// <param name="options">The options of the validating side.</param>
-    /// <param name="requireNameMatch">When true, a certificate name mismatch is also rejected (server-name validation on the client).</param>
+    /// <param name="requiredName">The host name or address the certificate must be issued for (server-name validation on the client), or <see langword="null"/> to accept any name.</param>
     /// <param name="allowNoCertificate">When true, a peer without a certificate is accepted (a server that does not require client certificates).</param>
     /// <param name="requiredUsage">The extended key usage the peer certificate must be valid for.</param>
     /// <param name="outcome">Receives the reason when the built-in validation rejects a certificate, and what it found out otherwise.</param>
     public static RemoteCertificateValidationCallback? BuildValidationCallback(
         ModbusTcpSecurityOptions options,
-        bool requireNameMatch,
+        string? requiredName,
         bool allowNoCertificate,
         string requiredUsage,
         ValidationOutcome outcome)
@@ -161,12 +161,19 @@ internal static class ModbusTls
             if (certificate is null)
                 return allowNoCertificate || outcome.Reject("the peer presented no certificate");
 
-            // Server-name validation (the subject alternative name must match the target host).
-            if (requireNameMatch && (sslPolicyErrors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0)
-                return outcome.Reject("the name in the certificate does not match the host the client connects to");
-
             using var peerCertificate = new X509Certificate2(certificate);
             var subject = LogText.Sanitize(peerCertificate.Subject);
+
+            // Server-name validation (the subject alternative name must match the target host).
+            // SslStream reports a mismatch for a chain it builds on its own, without the trusted
+            // certificates. On Windows that report is missing as soon as the chain has a more
+            // severe defect, and the peer decides what the chain is built from: a certificate
+            // that only carries the name of the CA is enough. So the name is compared here, too.
+            if (requiredName is not null &&
+                ((sslPolicyErrors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0 || !MatchesHostName(peerCertificate, requiredName)))
+            {
+                return outcome.Reject("the name in the certificate does not match the host the client connects to");
+            }
 
             // A pinned certificate is trusted as it is; no chain has to lead anywhere.
             var isPinned = hasTrustedPeers && Contains(trustedPeers!, peerCertificate);
@@ -225,11 +232,31 @@ internal static class ModbusTls
 
             try
             {
-                if (!customChain.Build(peerCertificate) && !IsRejectedOnlyForCriticalRoleExtension(customChain, peerCertificate, toleratedStatus))
+                // The verdict is taken from what the chain reports for its certificates, see below.
+                customChain.Build(peerCertificate);
+
+                if (customChain.ChainElements.Count == 0)
+                    return outcome.Reject($"the certificate '{subject}' could not be examined");
+
+                // Where trust begins: a pinned certificate itself, otherwise the first trusted
+                // certificate ABOVE the peer certificate. The peer certificate itself does not
+                // count: the trusted certificates are authorities, and a certificate that is meant
+                // to be trusted as a peer could otherwise be used by its holder to issue
+                // certificates with any role.
+                var anchorIndex = isPinned ? 0 : -1;
+
+                for (var i = 1; hasTrustedRoots && i < customChain.ChainElements.Count && anchorIndex < 0; i++)
                 {
-                    var status = string.Join(", ", customChain.ChainStatus.Select(entry => entry.Status.ToString()).Distinct());
-                    return outcome.Reject($"the certificate '{subject}' is not valid: {status}");
+                    if (Contains(trustedRoots!, customChain.ChainElements[i].Certificate))
+                        anchorIndex = i;
                 }
+
+                // Every link below the anchor is signature-checked by the chain; a link that does
+                // not hold is one of the defects.
+                var defects = GetDefects(customChain, anchorIndex, peerCertificate) & ~toleratedStatus;
+
+                if (defects != X509ChainStatusFlags.NoError)
+                    return outcome.Reject($"the certificate '{subject}' is not valid: {defects}");
 
                 if (isPinned)
                 {
@@ -239,19 +266,6 @@ internal static class ModbusTls
 
                 if (!hasTrustedRoots)
                     return outcome.Reject($"the certificate '{subject}' is not one of the trusted peer certificates");
-
-                // Every link of the built chain is signature-checked, so the chain is anchored if
-                // one of the certificates ABOVE the peer certificate is a trusted one. The peer
-                // certificate itself does not count: the trusted certificates are authorities, and
-                // a certificate that is meant to be trusted as a peer could otherwise be used by
-                // its holder to issue certificates with any role.
-                var anchorIndex = -1;
-
-                for (var i = 1; i < customChain.ChainElements.Count && anchorIndex < 0; i++)
-                {
-                    if (Contains(trustedRoots!, customChain.ChainElements[i].Certificate))
-                        anchorIndex = i;
-                }
 
                 if (anchorIndex < 0)
                 {
@@ -331,50 +345,148 @@ internal static class ModbusTls
     };
 
     /// <summary>
-    /// A role extension that is marked critical is unknown to the operating system, which
-    /// therefore rejects the certificate. This library does process the extension. The rejection
-    /// is overruled only if it is the single objection, concerns the peer certificate alone, and
-    /// the role extension is the only critical extension the platform might not know.
+    /// What is wrong with the chain as far as it matters: from the peer certificate up to the
+    /// certificate trust begins at (<paramref name="anchorIndex"/>, or the whole chain if there
+    /// is none).
+    /// <para>
+    /// What lies above the anchor is not part of the decision. The chain may continue there with
+    /// whatever certificate of a fitting name the platform knows - on Windows also one that an
+    /// earlier connection brought along - and a defect up there must not make a certificate
+    /// invalid that a trusted certificate vouches for. For the same reason it does not matter
+    /// whether and by whom the anchor itself was issued.
+    /// </para>
     /// </summary>
-    private static bool IsRejectedOnlyForCriticalRoleExtension(X509Chain chain, X509Certificate2 peerCertificate, X509ChainStatusFlags toleratedStatus)
+    private static X509ChainStatusFlags GetDefects(X509Chain chain, int anchorIndex, X509Certificate2 peerCertificate)
     {
-        const X509ChainStatusFlags unsupportedExtension = X509ChainStatusFlags.HasNotSupportedCriticalExtension;
+        const X509ChainStatusFlags issuerRelated =
+            X509ChainStatusFlags.NotSignatureValid |
+            X509ChainStatusFlags.UntrustedRoot |
+            X509ChainStatusFlags.PartialChain;
 
-        var status = X509ChainStatusFlags.NoError;
+        const X509ChainStatusFlags unknownCriticalExtension =
+            X509ChainStatusFlags.HasNotSupportedCriticalExtension |
+            X509ChainStatusFlags.InvalidExtension;
 
-        foreach (var entry in chain.ChainStatus)
-            status |= entry.Status;
+        var count = chain.ChainElements.Count;
+        var last = anchorIndex >= 0 ? anchorIndex : count - 1;
+        var namedByElements = X509ChainStatusFlags.NoError;
+        var defects = X509ChainStatusFlags.NoError;
 
-        if ((status & unsupportedExtension) == 0 || (status & ~(toleratedStatus | unsupportedExtension)) != 0)
-            return false;
-
-        if (chain.ChainElements.Count == 0)
-            return false;
-
-        for (var i = 1; i < chain.ChainElements.Count; i++)
+        for (var i = 0; i < count; i++)
         {
+            var status = X509ChainStatusFlags.NoError;
+
             foreach (var entry in chain.ChainElements[i].ChainElementStatus)
+                status |= entry.Status;
+
+            namedByElements |= status;
+
+            if (i > last)
+                continue;
+
+            if (i == anchorIndex)
+                status &= ~issuerRelated;
+
+            // A role extension that is marked critical is unknown to the operating system, which
+            // therefore objects to the certificate (Windows calls the extension invalid as well).
+            // This library does process the extension.
+            if (i == 0 &&
+                (status & X509ChainStatusFlags.HasNotSupportedCriticalExtension) != 0 &&
+                HasNoUnknownCriticalExtensionButTheRole(peerCertificate))
             {
-                if ((entry.Status & unsupportedExtension) != 0)
+                status &= ~unknownCriticalExtension;
+            }
+
+            defects |= status;
+        }
+
+        // what the platform reports for the chain as a whole without naming a certificate
+        // (Windows: a chain that does not end in a root)
+        foreach (var entry in chain.ChainStatus)
+        {
+            if ((entry.Status & namedByElements) == 0)
+                defects |= entry.Status;
+        }
+
+        return defects;
+    }
+
+    /// <summary>
+    /// Whether the role extension is the only critical extension of the certificate that the
+    /// platform might not know, and the extensions it does know can be read.
+    /// </summary>
+    private static bool HasNoUnknownCriticalExtensionButTheRole(X509Certificate2 certificate)
+    {
+        var hasCriticalRole = false;
+
+        try
+        {
+            foreach (var extension in certificate.Extensions)
+            {
+                // "invalid extension" must not cover for an extension that really is
+                switch (extension)
+                {
+                    case X509KeyUsageExtension keyUsage: _ = keyUsage.KeyUsages; break;
+                    case X509BasicConstraintsExtension basicConstraints: _ = basicConstraints.CertificateAuthority; break;
+                    case X509EnhancedKeyUsageExtension extendedKeyUsage: _ = extendedKeyUsage.EnhancedKeyUsages; break;
+                }
+
+                if (!extension.Critical)
+                    continue;
+
+                if (extension.Oid?.Value == ModbusRoleCertificate.RoleOid)
+                    hasCriticalRole = true;
+
+                else if (Array.IndexOf(_knownCriticalExtensions, extension.Oid?.Value) < 0)
                     return false;
             }
         }
-
-        var hasCriticalRole = false;
-
-        foreach (var extension in peerCertificate.Extensions)
+        catch (System.Security.Cryptography.CryptographicException)
         {
-            if (!extension.Critical)
-                continue;
-
-            if (extension.Oid?.Value == ModbusRoleCertificate.RoleOid)
-                hasCriticalRole = true;
-
-            else if (Array.IndexOf(_knownCriticalExtensions, extension.Oid?.Value) < 0)
-                return false;
+            return false;
         }
 
         return hasCriticalRole;
+    }
+
+    private static readonly System.Globalization.IdnMapping _idnMapping = new();
+
+#if !NET8_0_OR_GREATER
+    // not part of netstandard2.1, but there on the runtimes that have the feature (.NET 7 and later)
+    private static readonly System.Reflection.MethodInfo? _matchesHostname =
+        typeof(X509Certificate2).GetMethod("MatchesHostname", new[] { typeof(string), typeof(bool), typeof(bool) });
+#endif
+
+    /// <summary>
+    /// Whether the certificate is issued for the host name or address, by the rules SslStream
+    /// applies as well (subject alternative name, wildcards in the leftmost label, the common
+    /// name only if the certificate has no DNS names).
+    /// </summary>
+    private static bool MatchesHostName(X509Certificate2 certificate, string hostName)
+    {
+        // the form SslStream compares: without the dot of a fully qualified name, and in ASCII
+        var name = hostName.TrimEnd('.');
+
+        if (!System.Net.IPAddress.TryParse(name, out _))
+        {
+            try { name = _idnMapping.GetAscii(name); }
+            catch (ArgumentException) { /* compared as it is */ }
+        }
+
+        try
+        {
+#if NET8_0_OR_GREATER
+            return certificate.MatchesHostname(name);
+#else
+            // On an older runtime only the comparison of SslStream is available.
+            return _matchesHostname is null || (bool)_matchesHostname.Invoke(certificate, new object[] { name, true, true })!;
+#endif
+        }
+        catch (Exception)
+        {
+            // a name or a certificate that cannot be compared does not match
+            return false;
+        }
     }
 
     private static void DisableCertificateDownloads(X509ChainPolicy policy)
@@ -391,7 +503,7 @@ internal static class ModbusTls
     /// The policy for the chain SslStream builds on its own before it calls the validation
     /// callback. It must not fetch issuer certificates either.
     /// </summary>
-    private static X509ChainPolicy CreateTransportChainPolicy(ModbusTcpSecurityOptions options, bool hasBuiltInValidation)
+    public static X509ChainPolicy CreateTransportChainPolicy(ModbusTcpSecurityOptions options, bool hasBuiltInValidation)
     {
         var policy = new X509ChainPolicy();
 
@@ -440,14 +552,15 @@ internal static class ModbusTls
     public static Stream UpgradeClient(NetworkStream innerStream, ModbusTcpClientSecurityOptions options, string targetHost)
     {
         var outcome = new ValidationOutcome();
-        var validationCallback = BuildValidationCallback(options, options.ValidateServerName, allowNoCertificate: false, ServerAuthenticationOid, outcome);
+        var hostName = options.TargetHost ?? targetHost;
+        var validationCallback = BuildValidationCallback(options, options.ValidateServerName ? hostName : null, allowNoCertificate: false, ServerAuthenticationOid, outcome);
 
         var sslStream = new SslStream(innerStream, leaveInnerStreamOpen: false, validationCallback);
         var chainPolicy = CreateTransportChainPolicy(options, HasBuiltInValidation(options));
 
         var authOptions = new SslClientAuthenticationOptions
         {
-            TargetHost = options.TargetHost ?? targetHost,
+            TargetHost = hostName,
             EnabledSslProtocols = options.SslProtocols,
             CertificateRevocationCheckMode = chainPolicy.RevocationMode,
 
@@ -548,7 +661,7 @@ internal static class ModbusTls
     public static async Task<(Stream Stream, object? Session)> UpgradeServerAsync(TcpClient tcpClient, ModbusTcpServerSecurityOptions options, object? serverContext, ILogger logger, CancellationToken cancellationToken)
     {
         var outcome = new ValidationOutcome();
-        var validationCallback = BuildValidationCallback(options, requireNameMatch: false, allowNoCertificate: !options.RequireClientCertificate, ClientAuthenticationOid, outcome);
+        var validationCallback = BuildValidationCallback(options, requiredName: null, allowNoCertificate: !options.RequireClientCertificate, ClientAuthenticationOid, outcome);
 
         // Without a callback SslStream validates against the trust store of the operating system.
         // That must be a decision of the application, never the result of an empty collection.

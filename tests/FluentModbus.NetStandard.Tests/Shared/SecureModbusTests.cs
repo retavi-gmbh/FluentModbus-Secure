@@ -416,6 +416,29 @@ public class SecureModbusTests : IDisposable
         Assert.Equal(0, address.Connections);
     }
 
+    [Theory]
+    [InlineData("localhost", true)]
+    [InlineData("localhost.", true)]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("plc-17.example", false)]
+    [InlineData("192.0.2.1", false)]
+    public void Client_ComparesTheServerNameItself(string expectedName, bool isAccepted)
+    {
+        // Arrange: Windows does not report a name mismatch when the chain SslStream built has a
+        // more severe defect. The report then says "chain errors", whatever the name is. This
+        // build reaches the comparison of the runtime by reflection.
+        using var serverCertificate = TestPki.Issue(_root, CertificateSpec.Server());
+
+        var outcome = new ModbusTls.ValidationOutcome();
+        var callback = ModbusTls.BuildValidationCallback(ClientOptions(_operator), expectedName, allowNoCertificate: false, ModbusTls.ServerAuthenticationOid, outcome)!;
+
+        // Act
+        var accepted = callback(this, serverCertificate, null, System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors);
+
+        // Assert
+        Assert.Equal(isAccepted, accepted);
+    }
+
     [Fact]
     public void FeaturesOfTheNet8Build_AreRefusedInsteadOfIgnored()
     {

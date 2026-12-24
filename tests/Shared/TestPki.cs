@@ -276,10 +276,56 @@ internal static class TestPki
     public static string PrivateKeyToPem(X509Certificate2 certificate)
     {
         using var rsa = certificate.GetRSAPrivateKey() ?? throw new InvalidOperationException("The certificate has no RSA private key.");
-        return rsa.ExportPkcs8PrivateKeyPem();
+
+        try
+        {
+            return rsa.ExportPkcs8PrivateKeyPem();
+        }
+        catch (CryptographicException)
+        {
+            // Windows: a key that came from a PFX may only leave in encrypted form
+            const string password = "export";
+
+            var encrypted = rsa.ExportEncryptedPkcs8PrivateKey(password, new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, iterationCount: 1));
+
+            using var copy = RSA.Create();
+            copy.ImportEncryptedPkcs8PrivateKey(password, encrypted, out _);
+
+            return copy.ExportPkcs8PrivateKeyPem();
+        }
     }
 
     public static byte[] ToPfx(X509Certificate2 certificate) => certificate.Export(X509ContentType.Pfx);
+
+    /// <summary>
+    /// A CA certificate that only looks like <paramref name="original"/>: the same subject and
+    /// the same key identifier, but a key of its own. Self-signed, or issued by
+    /// <paramref name="issuer"/> so that it passes as an intermediate certificate.
+    /// </summary>
+    public static X509Certificate2 CreateImpostor(X509Certificate2 original, X509Certificate2? issuer = null)
+    {
+        using var rsa = RSA.Create(2048);
+
+        var request = new CertificateRequest(original.SubjectName, rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var keyIdentifier = original.Extensions.OfType<X509SubjectKeyIdentifierExtension>().First().SubjectKeyIdentifier!;
+
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(certificateAuthority: true, hasPathLengthConstraint: false, pathLengthConstraint: 0, critical: true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign | X509KeyUsageFlags.DigitalSignature, critical: true));
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(keyIdentifier, critical: false));
+
+        if (issuer is null)
+        {
+            using var selfSigned = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(5));
+            return Reimport(selfSigned);
+        }
+
+        request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(issuer, includeKeyIdentifier: true, includeIssuerAndSerial: false));
+
+        using var issued = request.Create(issuer, DateTimeOffset.UtcNow.AddHours(-12), DateTimeOffset.UtcNow.AddYears(5), NewSerial());
+        using var withKey = issued.CopyWithPrivateKey(rsa);
+
+        return Reimport(withKey);
+    }
 
     // DER encoding of an ASN.1 UTF8String. Kept independent from the library so that the tests do
     // not validate the library's encoder with itself.
@@ -309,5 +355,56 @@ internal static class TestPki
 
     // Export/re-import as PFX so the private key is reliably usable with SslStream on all platforms.
     private static X509Certificate2 Reimport(X509Certificate2 certificate)
-        => new(certificate.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.Exportable);
+    {
+        var result = new X509Certificate2(certificate.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.Exportable);
+
+        _created.TryAdd(result.Thumbprint, 0);
+
+        return result;
+    }
+
+    // ----- Windows: what the tests leave in the certificate store -----
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _created = new();
+
+    static TestPki()
+    {
+        // On Windows .NET copies the intermediate certificates a side sends into the store
+        // "Intermediate Certification Authorities" of the machine or the user, where they stay.
+        // The test certificates are taken out again when the test process ends.
+        if (OperatingSystem.IsWindows())
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => RemoveFromIntermediateStore();
+    }
+
+    /// <summary>Removes the certificates created by this class from the intermediate CA stores (Windows).</summary>
+    public static int RemoveFromIntermediateStore()
+    {
+        var removed = 0;
+
+        foreach (var location in new[] { StoreLocation.CurrentUser, StoreLocation.LocalMachine })
+        {
+            try
+            {
+                using var store = new X509Store(StoreName.CertificateAuthority, location);
+                store.Open(OpenFlags.ReadWrite | OpenFlags.OpenExistingOnly);
+
+                foreach (var certificate in store.Certificates)
+                {
+                    if (_created.ContainsKey(certificate.Thumbprint))
+                    {
+                        store.Remove(certificate);
+                        removed++;
+                    }
+
+                    certificate.Dispose();
+                }
+            }
+            catch (CryptographicException)
+            {
+                // no write access to this store, so nothing was put there either
+            }
+        }
+
+        return removed;
+    }
 }

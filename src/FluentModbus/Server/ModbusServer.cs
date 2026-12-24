@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 
 [assembly: InternalsVisibleTo("FluentModbus.Tests")]
+[assembly: InternalsVisibleTo("FluentModbus.NetStandard20.Tests")]
+[assembly: InternalsVisibleTo("FluentModbus.NetStandard21.Tests")]
 
 namespace FluentModbus;
 
