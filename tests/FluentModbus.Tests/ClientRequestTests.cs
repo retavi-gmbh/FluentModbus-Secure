@@ -658,12 +658,13 @@ public class ClientRequestTests : IClassFixture<XUnitFixture>
 
     /// <summary>
     /// A serial port with an input buffer: the answer to a broadcast arrives 20 ms after the
-    /// broadcast, the response to another request with the request.
+    /// broadcast, the response to another request with the request. The port looks at the clock
+    /// whenever it is used; nothing in it depends on when a timer or another thread gets to run.
     /// </summary>
     private sealed class AnsweringSerialPort : IModbusRtuSerialPort, IModbusRtuSerialPortInput
     {
         private readonly List<byte> _input = new();
-        private Timer? _timer;
+        private long _answerDueAt = long.MaxValue;
 
         public byte[] AnswerToBroadcast { get; set; } = Array.Empty<byte>();
 
@@ -677,16 +678,14 @@ public class ClientRequestTests : IClassFixture<XUnitFixture>
 
         public void Open() => IsOpen = true;
 
-        public void Close()
-        {
-            IsOpen = false;
-            _timer?.Dispose();
-        }
+        public void Close() => IsOpen = false;
 
         public void DiscardInBuffer()
         {
             lock (_input)
             {
+                ReceiveWhatIsDue();
+
                 Discarded += _input.Count;
                 _input.Clear();
             }
@@ -696,6 +695,8 @@ public class ClientRequestTests : IClassFixture<XUnitFixture>
         {
             lock (_input)
             {
+                ReceiveWhatIsDue();
+
                 var length = Math.Min(count, _input.Count);
 
                 _input.CopyTo(0, buffer, offset, length);
@@ -710,11 +711,16 @@ public class ClientRequestTests : IClassFixture<XUnitFixture>
 
         public void Write(byte[] buffer, int offset, int count)
         {
-            if (buffer[offset] == 0)
-                _timer = new Timer(_ => Receive(AnswerToBroadcast), null, 20, Timeout.Infinite);
+            lock (_input)
+            {
+                ReceiveWhatIsDue();
 
-            else
-                Receive(Response);
+                if (buffer[offset] == 0)
+                    _answerDueAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 50;
+
+                else
+                    _input.AddRange(Response);
+            }
         }
 
         public Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token)
@@ -723,10 +729,14 @@ public class ClientRequestTests : IClassFixture<XUnitFixture>
             return Task.CompletedTask;
         }
 
-        private void Receive(byte[] data)
+        // the answer to the broadcast is in the input buffer from 20 ms after the broadcast on
+        private void ReceiveWhatIsDue()
         {
-            lock (_input)
-                _input.AddRange(data);
+            if (Stopwatch.GetTimestamp() >= _answerDueAt)
+            {
+                _answerDueAt = long.MaxValue;
+                _input.AddRange(AnswerToBroadcast);
+            }
         }
     }
 

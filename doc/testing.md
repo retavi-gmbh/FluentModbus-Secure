@@ -31,6 +31,14 @@ each other's way.
 The test projects target .NET 8. On a machine that only has a newer runtime, set
 `DOTNET_ROLL_FORWARD=LatestMajor`.
 
+The unit and netstandard test projects start the thread pool with 64 threads
+(`ThreadPoolMinThreads`). xunit runs the tests on pool threads, and most tests block there; with
+the default of one thread per processor the servers under test waited up to 3.7 seconds for a
+thread on a machine with two processors (measured with a work item queued every 50 ms: 5 % of
+them waited longer than half a second), and tests with a timeout failed now and then. With the
+setting the longest wait was 49 ms. An application that uses the library is not affected by
+this: the servers do not block pool threads.
+
 | Variable | Effect |
 |---|---|
 | `DOTNET_ROLL_FORWARD=LatestMajor` | Runs the .NET 8 test projects on a newer runtime. |

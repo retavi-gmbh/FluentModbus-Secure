@@ -5,6 +5,13 @@
   <PropertyGroup>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <TargetFramework>$(TargetFrameworkVersion)</TargetFramework>
+
+    <!-- xunit runs the tests on threads of the thread pool, and most of them block there
+         (synchronous clients, waits, key generation). The pool starts with one thread per
+         processor and adds one or two a second; on a machine with few processors the servers
+         under test then wait seconds for a thread (measured: up to 3.7 s on two processors), and
+         tests with a timeout fail now and then. The threads are created when they are needed. -->
+    <ThreadPoolMinThreads>64</ThreadPoolMinThreads>
     <IsPackable>false</IsPackable>
     <RootNamespace>FluentModbus.NetStandard.Tests</RootNamespace>
     <DefineConstants>$(DefineConstants);LIBRARY_NETSTANDARD2_0</DefineConstants>
