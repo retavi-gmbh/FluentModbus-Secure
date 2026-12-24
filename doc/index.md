@@ -1,6 +1,10 @@
 # FluentModbus
 
-[![GitHub Actions](https://github.com/Apollo3zehn/FluentModbuss/actions/workflows/build-and-publish.yml/badge.svg)](https://github.com/Apollo3zehn/FluentModbus/actions) [![NuGet](https://img.shields.io/nuget/v/FluentModbus.svg?label=Nuget)](https://www.nuget.org/packages/FluentModbus)
+> This is the introduction of the original [FluentModbus](https://github.com/Apollo3zehn/FluentModbus)
+> project. It applies to this fork as well, with two differences: the package is called
+> `FluentModbus.Secure`, and some defaults are stricter (see the
+> [configuration reference](configuration.md)). Modbus/TCP Security has its own
+> [guide](secure-modbus-guide.md).
 
 FluentModbus is a .NET Standard library (2.0 and 2.1) that provides Modbus TCP/RTU server and client implementations for easy process data exchange. Both, the server and the client, implement class 0, class 1 and class 2 (partially) functions of the [specification](https://www.modbus.org/modbus-specifications). Namely, these are:
 
@@ -28,11 +32,11 @@ Here is a screenshot of the [sample](samples/modbus_tcp.md) console output using
 
 ### Install the package
 
-Simply start a new .NET Core project with the `FluentModbus` package installed:
+Simply start a new .NET project with the `FluentModbus.Secure` package installed:
 
 ```powershell
 PS> dotnet new console
-PS> dotnet add package FluentModbus
+PS> dotnet add package FluentModbus.Secure --prerelease
 ```
 
 # Modbus Client Section

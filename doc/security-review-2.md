@@ -393,11 +393,121 @@ an diesen Stellen trotzdem umgebaut, ein Nachweis des Fehlers fehlt aber:
   `TrustedPeerCertificates`; Gegenstellen müssen Zwischenzertifikate mitsenden; ein Client
   schließt nach einer gescheiterten Anfrage die Verbindung; `MaxConnections` ist 100.
 
+## Nachtrag: netstandard-Builds und Windows
+
+Stand: 2026-12-24. Windows (Schannel) und die netstandard-Builds standen unter „Nicht geprüft".
+Beides wurde nachgeholt: Zwei Testprojekte laufen gegen den netstandard2.0- und den
+netstandard2.1-Build, und die CI führt die Unit-Tests zusätzlich unter Windows Server 2022 aus.
+Der erste Windows-Lauf endete mit 9 fehlgeschlagenen von 433 Tests. Daraus ergaben sich vier
+weitere Befunde; alle sind behoben.
+
+| ID | Schwere | Befund | Beleg |
+|---|---|---|---|
+| R2-25 | hoch | Windows, Client: Ein Server kann sich als anderes Gerät ausgeben, die Prüfung des Servernamens greift nicht | beobachtet |
+| R2-26 | mittel | Ein Mangel oberhalb des vertrauten Zertifikats macht gültige Zertifikate ungültig | beobachtet |
+| R2-27 | niedrig | netstandard2.1: Beide Seiten rufen den Aussteller des eigenen Zertifikats aus dem Netz ab | beobachtet |
+| R2-28 | niedrig | Windows: Eine als kritisch markierte Rollen-Erweiterung wird abgelehnt | beobachtet |
+
+### R2-25 Windows: Prüfung des Servernamens
+
+Der Client entnahm die Namensabweichung der Meldung von `SslStream`
+(`SslPolicyErrors.RemoteCertificateNameMismatch`). `SslStream` bildet dafür eine eigene Kette,
+ohne die vertrauten Zertifikate der Anwendung, aber mit allem, was die Gegenstelle mitsendet.
+Unter Windows nennt die Meldung zu dieser Kette nur den schwersten Mangel: Ist eine Signatur in
+der Kette ungültig, fehlt die Namensabweichung.
+
+Beobachtet (Windows Server 2022, .NET 8): Ein `openssl s_server` zeigt ein gültiges
+Server-Zertifikat der vertrauten CA für `localhost` vor und sendet ein Zertifikat mit, das nur
+den Namen der CA trägt und einen anderen Schlüssel hat. Der Client verbindet mit
+`TargetHost = "plc-17.example"`. `SslStream` meldet `RemoteCertificateChainErrors`, die
+Namensabweichung nicht. Die Kette, die die Bibliothek selbst bildet, ist gültig, weil sie die
+echte CA kennt und Windows dann diese wählt. In der Testsuite selbst nahm der Client deshalb in
+drei Tests ein Zertifikat für den falschen Namen an; dort stammte das gleichnamige Zertifikat
+aus einem früheren Test.
+
+Voraussetzung für einen Angreifer: irgendein gültiges Server-Zertifikat der vertrauten CA mit
+Schlüssel, zum Beispiel das eines anderen Geräts, und eine Position im Netz. Die Wirkung
+entspricht `ValidateServerName = false`. Derselbe Effekt tritt ohne Angreifer ein, wenn im
+Windows-Speicher ein CA-Zertifikat gleichen Namens mit anderem Schlüssel liegt, etwa nach einem
+Schlüsselwechsel der CA. Unter Linux wird die Abweichung in jedem dieser Fälle gemeldet.
+
+Behoben: Die Bibliothek vergleicht den Namen zusätzlich selbst (`X509Certificate2.MatchesHostname`;
+im netstandard2.1-Build über Reflection, auf Laufzeiten vor .NET 7 bleibt es bei der Meldung der
+Plattform). Tests: `Client_ComparesTheServerNameItself`, `Client_ComparesTheServerAddressItself`,
+`Client_NameComparison_HandlesWildcardsAndUnusualNames`, `Client_AcceptsTheSameNamesInAHandshake`,
+`Client_RejectsAnotherName_AlsoWhenTheServerSendsACertificateWithTheNameOfTheCa`. Ohne die
+Korrektur schlagen sieben der Fälle auch unter Linux fehl, weil sie die Meldung von Windows
+nachstellen.
+
+### R2-26 Bewertung der Kette oberhalb des Vertrauensankers
+
+Die Kette wurde als Ganzes bewertet. Vertraut die Anwendung einer Zwischen-CA direkt oder ist ein
+Zertifikat gepinnt, setzt die Plattform die Kette darüber mit dem fort, was sie an Zertifikaten
+passenden Namens kennt. Unter Windows genügt dafür der Name; der Schlüssel muss nicht passen.
+Ein solches Zertifikat machte die Signatur der vertrauten Zwischen-CA „ungültig" und damit jedes
+Zertifikat darunter.
+
+Beobachtet: Unter Linux, wenn der Client ein Zertifikat mit Namen und Key Identifier der Root
+mitsendet (er schadet damit nur sich selbst). Unter Windows auch, wenn ein gleichnamiges
+Zertifikat im Zertifikatsspeicher liegt; der Test `TrustedIntermediate_NeedsOnlyItsOwnList`
+schlug so fehl.
+
+Behoben: Bewertet wird vom Zertifikat der Gegenstelle bis zum vertrauten Zertifikat. Was darüber
+liegt, und von wem das vertraute Zertifikat selbst ausgestellt ist, zählt nicht. Darunter muss
+weiterhin jede Signatur stimmen. Tests: `TrustedIntermediate_IsNotAffectedByACertificateThatPosesAsItsIssuer`,
+`PinnedCertificate_IsNotAffectedByACertificateThatPosesAsItsIssuer`,
+`CertificateOfACaThatOnlyLooksLikeTheTrustedOne_IsRejected`.
+
+### R2-27 netstandard2.1: Abruf für das eigene Zertifikat
+
+Der netstandard2.1-Build übergab das eigene Zertifikat als einfaches Zertifikat. `SslStream`
+sucht dann dessen Aussteller und ruft die im Zertifikat genannte Adresse ab, bei jedem Handshake
+(beobachtet: vier Verbindungen je Handshake). Die Adresse stammt aus dem eigenen Zertifikat,
+nicht von der Gegenstelle. Behoben: Das Zertifikat wird wie im net8.0-Build als
+Offline-Zertifikatskontext übergeben, wo die Laufzeit ihn kennt (.NET 5 und neuer).
+
+### R2-28 Windows: kritische Rollen-Erweiterung
+
+Windows meldet eine unbekannte kritische Erweiterung zusätzlich als „ungültige Erweiterung".
+Die Ausnahme für die Rollen-Erweiterung aus R2-20 ließ nur die erste Meldung zu. Behoben; damit
+die zweite Meldung keinen echten Fehler verdeckt, müssen sich Schlüsselverwendung, erweiterte
+Schlüsselverwendung und Basic Constraints des Zertifikats lesen lassen.
+
+### Verhalten von Windows, das die Bibliothek nicht ändert
+
+- **Eigenes Zertifikat:** Windows vervollständigt die Kette des Zertifikats, das eine Seite
+  vorzeigt, selbst und ruft dafür bei Bedarf die im Zertifikat genannte Adresse ab. Mit
+  `IntermediateCertificates` unterbleibt das meist, aber nicht, wenn im Zertifikatsspeicher ein
+  gleichnamiges CA-Zertifikat mit anderem Schlüssel liegt (beobachtet). Die Adresse bestimmt die
+  eigene CA, nicht die Gegenstelle.
+- **Zertifikat der Gegenstelle:** Weder die Bibliothek noch Windows rufen dafür etwas ab.
+  Geprüft mit `openssl` als Gegenstelle in beiden Richtungen, mit und ohne mitgesendete
+  Zwischen-CA, mit und ohne gleichnamige Zertifikate im Speicher: jeweils kein Abruf.
+- **Zertifikatsspeicher:** .NET kopiert die Zertifikate aus `IntermediateCertificates` in den
+  Speicher „Zwischenzertifizierungsstellen" des Rechners oder des Benutzers. Sie bleiben dort.
+  Die Tests entfernen ihre Zertifikate am Ende wieder (nach dem Lauf geprüft: keine übrig).
+
+Diese Punkte stehen im Leitfaden unter „Linux und Windows".
+
+### Ergebnisse nach den Korrekturen
+
+| Umgebung | Unit | netstandard2.0 | netstandard2.1 | Ende-zu-Ende |
+|---|---|---|---|---|
+| Linux, .NET 10 (lokal) | 461 bestanden, 1 übersprungen | 10 bestanden | 31 bestanden | 52 bestanden |
+| Linux, .NET 8 (CI) | CI_LINUX |
+| Windows Server 2022, .NET 8 (CI) | CI_WINDOWS |
+
+Unter Windows werden vier Tests übersprungen, die zählen, ob eine Seite den Aussteller ihres
+eigenen Zertifikats abruft (siehe oben), dazu der schon vorher übersprungene Lasttest.
+
+Der Docker-Harness `interop/` (Go-Implementierung `simonvetter/modbus` v1.6.4 mit Rollen,
+`pymodbus` 3.7.4, je als Server und als Client) lief am 2026-12-23 gegen den aktuellen Stand:
+alle vier Szenarien bestanden.
+
 ## Nicht geprüft
 
-- Windows (Schannel) und netstandard2.1 zur Laufzeit; im Review auch die .NET-8-Laufzeit (siehe
-  R2-08). Die Korrekturen wurden unter Linux mit den Laufzeiten .NET 10 und .NET 8 ausgeführt,
-  nicht unter Windows und nicht mit den netstandard-Builds.
+- Die netstandard-Builds auf Laufzeiten vor .NET 8 und auf .NET Framework; macOS.
+- Windows nur in der CI (Windows Server 2022); die Ende-zu-Ende-Tests laufen dort nicht.
 - `ModbusRtuClient` und `ModbusRtuOverTcpClient` (im Review; bei der Behebung von R2-02 und
   R2-17 wurden sie mit geprüft, an einem echten seriellen Port nur über ein Pseudo-Terminal).
 - Verhalten unter Last über die genannten Messungen hinaus.

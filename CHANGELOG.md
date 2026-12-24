@@ -1,4 +1,4 @@
-## vNext - xxxx-xx-xx
+## v6.0.0-preview.1 - unreleased
 
 ### Features
 - Added support for **Modbus/TCP Security** (mbaps): TLS-secured Modbus TCP with mutual X.509
@@ -32,6 +32,9 @@
   package, GitHub Actions are pinned to commits, and jobs only get read access by default.
 - New test projects run against the netstandard2.0 and the netstandard2.1 build of the library,
   which the main test project never loads.
+- CI runs the unit tests and the netstandard tests on Windows as well; a release needs both
+  platforms to pass.
+- The package contains the license text.
 - Releases: only tags that start with `v` publish, the tagged commit must be on `dev` and the tag
   must name the version in `version.json`. The publish job runs in the environment `nuget`, takes
   its condition from the event instead of from a variable the build could overwrite, and pushes
@@ -113,8 +116,21 @@
   presented as the peer certificate itself is rejected.
 - Modbus/TCP Security: during the handshake both sides fetched a missing issuer certificate from
   the address named in the peer's certificate (authority information access), for a peer that had
-  not proven anything yet. Nothing is fetched anymore; peers have to send their intermediate
-  certificates.
+  not proven anything yet. Nothing is fetched for the certificate of a peer anymore; peers have
+  to send their intermediate certificates. (On Windows the operating system still completes the
+  chain of the certificate a side presents itself, see the guide.)
+- Modbus/TCP Security, client on Windows: a server could pass as another device. The check of
+  the server name relied on what `SslStream` reports, and on Windows that report does not mention
+  a name mismatch when the chain `SslStream` builds on its own has a more severe defect. A server
+  causes one by sending along a certificate that merely carries the name of the CA. Whoever holds
+  any server certificate of the trusted CA could do that. The library now compares the name
+  itself, on every platform.
+- Modbus/TCP Security: a certificate chain is judged from the peer certificate up to the trusted
+  certificate, not beyond. Before, a defect above an intermediate CA that is trusted directly, or
+  above a pinned certificate, made valid certificates invalid; on Windows any certificate of the
+  same name in the certificate store could be that defect.
+- Modbus/TCP Security, Windows: a role extension marked critical was rejected, because Windows
+  reports it as an invalid extension as well.
 - Modbus/TCP Security, netstandard2.1 build: client and server looked for the issuers of their
   own certificate on the network (at the address the certificate names) during every handshake.
   The certificate is now handed over the same way as in the net8.0 build, without that search,

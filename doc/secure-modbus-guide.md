@@ -1,13 +1,14 @@
 # Secure Modbus – Guide (EN) / Anleitung (DE)
 
-> ⚠️ **Development project – not production-tested.**
-> This Modbus/TCP Security feature is a work in progress. It has unit tests and a working sample,
-> but it has **not** been tested or audited for production use. Use it at your own risk.
+> **Status: preview.** The feature is covered by unit tests, end-to-end tests against other
+> implementations and two security reviews that are part of this repository
+> ([testing](testing.md), [review](security-review-2.md)). It has not been audited by an
+> independent party and has no field experience yet.
 >
-> ⚠️ **Entwicklungsprojekt – nicht für den Produktivbetrieb getestet.**
-> Diese Modbus/TCP-Security-Funktion ist in Entwicklung. Es gibt Unit-Tests und ein lauffähiges
-> Beispiel, aber sie wurde **nicht** für den Produktiveinsatz getestet oder geprüft. Nutzung auf
-> eigenes Risiko.
+> **Stand: Vorabversion.** Die Funktion ist durch Unit-Tests, Ende-zu-Ende-Tests gegen andere
+> Implementierungen und zwei Security-Reviews abgedeckt, die in diesem Repository liegen
+> ([Tests](testing.md), [Review](security-review-2.md)). Eine Prüfung durch Dritte und
+> Erfahrung aus dem Feld gibt es noch nicht.
 
 ---
 
@@ -208,6 +209,25 @@ Rules of the offline check:
 - Other implementations may be stricter. Python 3.13, for example, requires the subject and
   authority key identifier extensions on every certificate below the root.
 - Only TLS 1.2 and TLS 1.3 can be enabled.
+
+### Linux and Windows
+
+The library behaves the same on both. Two things are done by the platform and differ:
+
+- **Linux** (TLS by OpenSSL): neither side fetches anything from the network during a handshake,
+  unless `RevocationMode` is `Online`.
+- **Windows** (TLS by Schannel):
+  - Windows completes the chain of the certificate a side **presents** on its own. If it cannot
+    do so from its certificate stores, it contacts the address that certificate names for its
+    issuer. The library cannot turn that off. To avoid it, issue certificates without such an
+    address (authority information access) or install the CA certificates in the Windows store.
+    Certificates of a **peer** never make either side fetch anything, on no platform.
+  - .NET copies the certificates in `IntermediateCertificates` into the Windows store
+    "Intermediate Certification Authorities" (of the machine, or of the user if the process may
+    not write there). They stay there after the process has ended.
+  - `EnforceSpecCipherSuites` has no effect; Windows decides on the cipher suites.
+
+CI runs the tests on Ubuntu 24.04 and Windows Server 2022. macOS is not tested.
 
 ### Full example
 
@@ -418,6 +438,27 @@ Regeln der Offline-Prüfung:
 - Andere Implementierungen können strenger sein. Python 3.13 verlangt zum Beispiel die Erweiterungen
   Subject Key Identifier und Authority Key Identifier auf jedem Zertifikat unterhalb der Root.
 - Es lassen sich nur TLS 1.2 und TLS 1.3 aktivieren.
+
+### Linux und Windows
+
+Die Bibliothek verhält sich auf beiden gleich. Zwei Dinge erledigt die Plattform, und sie
+unterscheiden sich:
+
+- **Linux** (TLS durch OpenSSL): Während eines Handshakes ruft keine Seite etwas aus dem Netz ab,
+  außer bei `RevocationMode = Online`.
+- **Windows** (TLS durch Schannel):
+  - Windows vervollständigt die Kette des Zertifikats, das eine Seite **vorzeigt**, selbst.
+    Gelingt das aus den Zertifikatsspeichern nicht, ruft es die Adresse ab, die dieses Zertifikat
+    für seinen Aussteller nennt. Die Bibliothek kann das nicht abschalten. Wer es vermeiden will,
+    stellt Zertifikate ohne eine solche Adresse aus (Authority Information Access) oder
+    installiert die CA-Zertifikate im Windows-Speicher. Zertifikate der **Gegenstelle** führen
+    auf keiner Plattform dazu, dass eine Seite etwas abruft.
+  - .NET kopiert die Zertifikate aus `IntermediateCertificates` in den Windows-Speicher
+    „Zwischenzertifizierungsstellen" (des Rechners, oder des Benutzers, wenn der Prozess dort
+    nicht schreiben darf). Sie bleiben dort, auch nach dem Ende des Prozesses.
+  - `EnforceSpecCipherSuites` hat keine Wirkung; über die Cipher-Suites entscheidet Windows.
+
+Die CI führt die Tests unter Ubuntu 24.04 und Windows Server 2022 aus. macOS ist nicht getestet.
 
 ### Vollständiges Beispiel
 
