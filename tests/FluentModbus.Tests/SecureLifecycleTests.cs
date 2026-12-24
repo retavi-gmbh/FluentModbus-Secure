@@ -136,7 +136,14 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
 
         // hold the handshake inside the certificate validation until the server has stopped
         using var gate = new ManualResetEventSlim(false);
-        options.RemoteCertificateValidationCallback = (_, _, _, _) => { gate.Wait(TimeSpan.FromSeconds(10)); return true; };
+        using var handshakeIsHeld = new ManualResetEventSlim(false);
+
+        options.RemoteCertificateValidationCallback = (_, _, _, _) =>
+        {
+            handshakeIsHeld.Set();
+            gate.Wait(TimeSpan.FromSeconds(30));
+            return true;
+        };
 
         using var server = new ModbusTcpServer();
         server.StartSecure(endpoint, options);
@@ -155,12 +162,13 @@ public class SecureLifecycleTests : IClassFixture<XUnitFixture>, IDisposable
             }
         });
 
-        await Task.Delay(700);
+        // No fixed waiting times: on a busy machine neither the handshake nor a task that is
+        // only scheduled has got anywhere after a few hundred milliseconds.
+        Assert.True(handshakeIsHeld.Wait(TimeSpan.FromSeconds(20)));
 
-        var stopTask = Task.Run(server.Stop);
-        await Task.Delay(300);
+        // Stop does not wait for the handshake it ends; when it returns, the server has stopped.
+        server.Stop();
         gate.Set();
-        await stopTask;
 
         Assert.False(await clientTask);
         Assert.Equal(0, server.GetHoldingRegisters(0)[7]);
