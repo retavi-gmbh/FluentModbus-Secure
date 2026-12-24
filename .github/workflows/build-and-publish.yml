@@ -220,4 +220,6 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          # a version with a suffix (v6.0.0-preview.1) is a pre-release on GitHub as well
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: artifacts/package/release/*.nupkg
