@@ -399,8 +399,8 @@ Stand: 2026-12-24. Windows (Schannel) und die netstandard-Builds standen unter �
 Beides wurde nachgeholt: Zwei Testprojekte laufen gegen den netstandard2.0- und den
 netstandard2.1-Build, und die CI führt die Unit-Tests zusätzlich unter Windows Server 2022 aus.
 Der erste Windows-Lauf endete mit 9 fehlgeschlagenen von 433 Tests. Daraus ergaben sich vier
-weitere Befunde, ein fünfter aus einem Test, der in der CI gelegentlich fehlschlug; alle sind
-behoben.
+weitere Befunde, ein fünfter aus einem Test, der in der CI gelegentlich fehlschlug, und zwei
+aus einer unabhängigen Durchsicht der Korrekturen; alle sind behoben.
 
 | ID | Schwere | Befund | Beleg |
 |---|---|---|---|
@@ -492,6 +492,56 @@ Start zurückgesetzt. Tests: `SynchronousTcpServer_ProcessesRequestsOnlyWhenUpda
 `SynchronousRtuServer_ProcessesRequestsOnlyWhenUpdateIsCalled`; ohne die Korrektur schlagen
 beide immer fehl.
 
+### Unabhängige Durchsicht der geänderten Zertifikatsprüfung
+
+Die Änderungen aus R2-25 bis R2-28 hat ein zweiter Prüfer ohne Kenntnis der Begründungen gelesen
+(Quelltext der Bibliothek, dazu die Quellen von .NET 8 und OpenSSL 1.1.1f, 1.1.1w und 3.0;
+nichts ausgeführt). Ergebnis:
+
+| ID | Schwere | Befund | Beleg |
+|---|---|---|---|
+| R2-30 | niedrig bis mittel | OpenSSL 1.1.1g und älter: Ein gefälschtes Zertifikat wird angenommen, wenn OpenSSL den Schlüssel der vertrauten CA nicht lesen kann | aus den Quellen abgeleitet, nicht nachgestellt |
+| R2-31 | niedrig | Bei einer IP-Adresse als Ziel genügt ein Zertifikat, das die Adresse nur im Common Name trägt | beobachtet |
+
+**R2-30.** Die Bewertung bis zum Vertrauensanker (R2-26) lässt am Anker die Meldung „Signatur
+ungültig" außer Acht, weil sie dort sagt, dass der Anker nicht von dem stammt, was die Plattform
+für seinen Aussteller hält. OpenSSL bis 1.1.1g meldet dasselbe aber auch am Aussteller, wenn es
+dessen öffentlichen Schlüssel nicht lesen kann, und prüft dann die Signatur des Zertifikats
+darunter nicht. Hat die Anwendung einer CA mit einem solchen Schlüssel vertraut (zum Beispiel
+einer Kurve, die diese OpenSSL-Version nicht kennt), wäre ein Zertifikat mit dem Namen dieser CA
+und beliebiger Signatur angenommen worden. Der Stand vor R2-26 hätte es abgelehnt. Die
+Voraussetzung ist eng (Ubuntu 20.04 liefert 1.1.1f), die Wirkung wäre die Umgehung der
+Authentifizierung. Behoben: Die Meldung wird am Anker nur noch übergangen, wenn sich dessen
+öffentlicher Schlüssel lesen lässt. Nachgestellt ist der Fall nicht; auf dem Prüfrechner läuft
+OpenSSL 3.5, das einen solchen Aussteller schon beim Aufbau der Kette verwirft.
+
+**R2-31.** `X509Certificate2.MatchesHostname` nimmt eine Adresse auch aus dem Common Name, wenn
+das Zertifikat keine Adressen aufführt. Unter Linux lehnt OpenSSL das ohnehin ab; unter Windows
+ist das nicht gesichert. Behoben im net8.0-Build: Eine Adresse muss als Adresse im Subject
+Alternative Name stehen. Test: `Client_DoesNotTakeAnAddressFromTheCommonName`.
+
+Zusätzlich vergleicht die Bibliothek die Gültigkeitszeiträume jetzt selbst. Anlass: OpenSSL bis
+1.1.1h prüft sie bei einer Kette aus einem einzelnen Zertifikat, dessen Aussteller fehlt, nicht
+(ein gepinntes, abgelaufenes Zertifikat wäre dort angenommen worden; ebenfalls aus den Quellen
+abgeleitet).
+
+Als sauber nachvollzogen meldet die Durchsicht: Signatur, Gültigkeit, CA-Eigenschaft, Pfadlänge,
+Schlüsselverwendung und Namensbeschränkungen zwischen Gegenstelle und Anker; die Bestimmung des
+Ankers (Vergleich der vollständigen Zertifikate, nie an Position 0); alle Wege ohne Anker enden
+in einer Ablehnung; Sperrprüfung und Sitzungsende decken dieselben Zertifikate ab wie zuvor.
+
+Bewusst so belassen:
+
+- Oberhalb des Ankers zählt nichts mehr, auch kein abgelaufenes oder vom Betriebssystem
+  gesperrtes Zertifikat. Das ist der Sinn von R2-26: Die Anwendung vertraut dem Anker selbst.
+- Windows, Zertifikat mit kritischer Rollen-Erweiterung: Die Meldung „ungültige Erweiterung"
+  wird übergangen, wenn sich Schlüsselverwendung, erweiterte Schlüsselverwendung und Basic
+  Constraints lesen lassen. Eine andere fehlerhaft kodierte Erweiterung (etwa der Subject
+  Alternative Name) fiele dann nicht auf. Dafür müsste die vertraute CA ein solches Zertifikat
+  signiert haben.
+- netstandard2.1-Build auf Laufzeiten vor .NET 7: Der eigene Namensvergleich fehlt dort, R2-25
+  ist auf Windows mit solchen Laufzeiten nicht behoben.
+
 ### Verhalten von Windows, das die Bibliothek nicht ändert
 
 - **Eigenes Zertifikat:** Windows vervollständigt die Kette des Zertifikats, das eine Seite
@@ -512,9 +562,9 @@ Diese Punkte stehen im Leitfaden unter „Linux und Windows".
 
 | Umgebung | Unit | netstandard2.0 | netstandard2.1 | Ende-zu-Ende |
 |---|---|---|---|---|
-| Linux, .NET 10 (lokal) | 463 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
-| Linux, .NET 8 (CI) | 463 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
-| Windows Server 2022, .NET 8 (CI) | 459 bestanden, 5 übersprungen | 10 bestanden | 29 bestanden, 3 übersprungen | nicht ausgeführt |
+| Linux, .NET 10 (lokal) | 465 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
+| Linux, .NET 8 (CI) | 465 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
+| Windows Server 2022, .NET 8 (CI) | 461 bestanden, 5 übersprungen | 10 bestanden | 29 bestanden, 3 übersprungen | nicht ausgeführt |
 
 Unter Windows werden die Tests übersprungen, die in einem Handshake zählen, ob eine Seite einen
 Aussteller abruft (vier in der Unit-Suite, drei in der netstandard2.1-Suite): Dort ruft das

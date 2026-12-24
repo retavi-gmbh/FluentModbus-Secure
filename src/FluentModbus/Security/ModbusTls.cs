@@ -371,6 +371,7 @@ internal static class ModbusTls
         var last = anchorIndex >= 0 ? anchorIndex : count - 1;
         var namedByElements = X509ChainStatusFlags.NoError;
         var defects = X509ChainStatusFlags.NoError;
+        var now = DateTime.Now;
 
         for (var i = 0; i < count; i++)
         {
@@ -385,7 +386,26 @@ internal static class ModbusTls
                 continue;
 
             if (i == anchorIndex)
-                status &= ~issuerRelated;
+            {
+                var ignored = issuerRelated;
+
+                // An invalid signature reported for the anchor normally says that the anchor was
+                // not signed by what the platform took for its issuer. Some versions of OpenSSL
+                // report the same for a certificate whose public key they cannot read, and then
+                // do not check the signature of the certificate below it. A CA with such a key
+                // must not vouch for anything.
+                if (i > 0 && !HasReadablePublicKey(chain.ChainElements[i].Certificate))
+                    ignored &= ~X509ChainStatusFlags.NotSignatureValid;
+
+                status &= ~ignored;
+            }
+
+            // The validity period is compared here as well: not every version of every platform
+            // checks it for every form of chain (a single certificate whose issuer is unknown).
+            var certificate = chain.ChainElements[i].Certificate;
+
+            if (now < certificate.NotBefore || now > certificate.NotAfter)
+                status |= X509ChainStatusFlags.NotTimeValid;
 
             // A role extension that is marked critical is unknown to the operating system, which
             // therefore objects to the certificate (Windows calls the extension invalid as well).
@@ -449,6 +469,25 @@ internal static class ModbusTls
         return hasCriticalRole;
     }
 
+    private static bool HasReadablePublicKey(X509Certificate2 certificate)
+    {
+        try
+        {
+            using var rsa = certificate.GetRSAPublicKey();
+
+            if (rsa is not null)
+                return true;
+
+            using var ecdsa = certificate.GetECDsaPublicKey();
+
+            return ecdsa is not null;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private static readonly System.Globalization.IdnMapping _idnMapping = new();
 
 #if !NET8_0_OR_GREATER
@@ -458,16 +497,19 @@ internal static class ModbusTls
 #endif
 
     /// <summary>
-    /// Whether the certificate is issued for the host name or address, by the rules SslStream
-    /// applies as well (subject alternative name, wildcards in the leftmost label, the common
-    /// name only if the certificate has no DNS names).
+    /// Whether the certificate is issued for the host name or address. A name is compared by the
+    /// rules SslStream applies as well (subject alternative name, wildcards in the leftmost
+    /// label, the common name only if the certificate has no DNS names). An address has to be
+    /// listed as an address in the subject alternative name (net8.0 build; the netstandard2.1
+    /// build leaves that to the comparison of the runtime).
     /// </summary>
     private static bool MatchesHostName(X509Certificate2 certificate, string hostName)
     {
         // the form SslStream compares: without the dot of a fully qualified name, and in ASCII
         var name = hostName.TrimEnd('.');
+        var isAddress = System.Net.IPAddress.TryParse(name, out var address);
 
-        if (!System.Net.IPAddress.TryParse(name, out _))
+        if (!isAddress)
         {
             try { name = _idnMapping.GetAscii(name); }
             catch (ArgumentException) { /* compared as it is */ }
@@ -476,6 +518,28 @@ internal static class ModbusTls
         try
         {
 #if NET8_0_OR_GREATER
+            // The comparison of the runtime would take an address from the common name, too,
+            // when the certificate lists no addresses.
+            if (isAddress)
+            {
+                foreach (var extension in certificate.Extensions)
+                {
+                    if (extension.Oid?.Value != "2.5.29.17")
+                        continue;
+
+                    var alternativeNames = extension as X509SubjectAlternativeNameExtension
+                        ?? new X509SubjectAlternativeNameExtension(extension.RawData, extension.Critical);
+
+                    foreach (var listed in alternativeNames.EnumerateIPAddresses())
+                    {
+                        if (listed.Equals(address))
+                            return true;
+                    }
+                }
+
+                return false;
+            }
+
             return certificate.MatchesHostname(name);
 #else
             // On an older runtime only the comparison of SslStream is available.

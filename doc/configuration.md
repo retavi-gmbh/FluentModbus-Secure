@@ -203,7 +203,7 @@ options object later has no effect. Revocation lists are replaced with
 | Setting | Default | Meaning |
 |---|---|---|
 | `TargetHost` | the address connected to | Name for server name indication and for the name check. |
-| `ValidateServerName` | `true` | The server certificate must be issued for `TargetHost` (subject alternative name; an IP address needs an IP entry; a wildcard stands for the leftmost label; the common name counts only if the certificate has no DNS names). Off: every server certificate of the trusted CA is accepted, whatever device it was issued to. On the `netstandard2.1` build with a runtime older than .NET 7 the comparison is the one of the platform alone. |
+| `ValidateServerName` | `true` | The server certificate must be issued for `TargetHost` (subject alternative name; an IP address needs an IP entry; a wildcard stands for the leftmost label; the common name counts only for a name, and only if the certificate has no DNS names). Off: every server certificate of the trusted CA is accepted, whatever device it was issued to. `netstandard2.1` build: the comparison of the address is left to the runtime, and with a runtime older than .NET 7 the whole comparison is the one of the platform alone. |
 
 ### Revocation lists
 

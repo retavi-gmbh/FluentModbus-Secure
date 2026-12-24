@@ -222,6 +222,15 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
             NotAfter = DateTimeOffset.UtcNow.AddHours(-1)
         });
 
+        using var notYetValid = TestPki.Issue(otherRoot, new CertificateSpec
+        {
+            CommonName = "not-yet-valid",
+            ExtendedKeyUsages = new[] { CertificateSpec.ClientAuth },
+            Role = "operator",
+            NotBefore = DateTimeOffset.UtcNow.AddHours(1),
+            NotAfter = DateTimeOffset.UtcNow.AddHours(12)
+        });
+
         using var serverOnly = TestPki.Issue(otherRoot, new CertificateSpec
         {
             CommonName = "server-only",
@@ -231,9 +240,10 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
 
         var serverOptions = ServerOptions();
         serverOptions.TrustedRootCertificates = null;
-        serverOptions.TrustedPeerCertificates = Collection(expired, serverOnly);
+        serverOptions.TrustedPeerCertificates = Collection(expired, notYetValid, serverOnly);
 
         Assert.False(IsServed(serverOptions, expired));
+        Assert.False(IsServed(serverOptions, notYetValid));
         Assert.False(IsServed(serverOptions, serverOnly));
     }
 
@@ -765,6 +775,27 @@ public class SecurePkiHardeningTests : IClassFixture<XUnitFixture>, IDisposable
         var callback = ModbusTls.BuildValidationCallback(ClientOptions(_clientCertificate), expectedAddress, allowNoCertificate: false, ModbusTls.ServerAuthenticationOid, outcome)!;
 
         Assert.Equal(isAccepted, callback(this, forAddresses, null, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Client_DoesNotTakeAnAddressFromTheCommonName(bool hasDnsNames)
+    {
+        // An address must be listed as an address. The name comparison of .NET would also take
+        // it from the common name of a certificate that lists no addresses.
+        using var certificate = TestPki.Issue(_root, new CertificateSpec
+        {
+            CommonName = "192.0.2.1",
+            ExtendedKeyUsages = new[] { CertificateSpec.ServerAuth },
+            DnsNames = hasDnsNames ? new[] { "plc.example" } : Array.Empty<string>()
+        });
+
+        var outcome = new ModbusTls.ValidationOutcome();
+        var callback = ModbusTls.BuildValidationCallback(ClientOptions(_clientCertificate), "192.0.2.1", allowNoCertificate: false, ModbusTls.ServerAuthenticationOid, outcome)!;
+
+        Assert.False(callback(this, certificate, null, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.Contains("name in the certificate", outcome.RejectionReason);
     }
 
     [Theory]

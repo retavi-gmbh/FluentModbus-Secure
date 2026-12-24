@@ -132,6 +132,13 @@
   same name in the certificate store could be that defect.
 - Modbus/TCP Security, Windows: a role extension marked critical was rejected, because Windows
   reports it as an invalid extension as well.
+- Modbus/TCP Security, client: when it connects to an IP address, the certificate has to list
+  that address as an address in its subject alternative name. The comparison of .NET also takes
+  it from the common name of a certificate that lists none (net8.0 build).
+- Modbus/TCP Security: the validity period of every certificate up to the trusted one is compared
+  by the library as well, and a trusted CA whose public key cannot be read does not vouch for a
+  certificate. Both close cases in which older versions of OpenSSL (1.1.1g and before) leave a
+  check out; neither was reproduced, they follow from reading the sources.
 - Modbus/TCP Security, netstandard2.1 build: client and server looked for the issuers of their
   own certificate on the network (at the address the certificate names) during every handshake.
   The certificate is now handed over the same way as in the net8.0 build, without that search,
