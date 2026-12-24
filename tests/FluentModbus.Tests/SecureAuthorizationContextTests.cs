@@ -377,9 +377,10 @@ public class SecureAuthorizationContextTests : IClassFixture<XUnitFixture>, IDis
         using var server = new ModbusTcpServer(logger);
         server.StartSecure(endpoint, options);
 
+        // No request: the server notices the end of a session on its own, and on a slow machine
+        // a session of one second can be over before a first request arrives.
         using var client = Connect(endpoint, _operator);
-        client.ReadHoldingRegisters<short>(0, 0, 1);
 
-        Assert.Single(logger.WaitFor(ModbusSecurityEventIds.SessionExpired));
+        Assert.Single(logger.WaitFor(ModbusSecurityEventIds.SessionExpired, timeoutMilliseconds: 20000));
     }
 }

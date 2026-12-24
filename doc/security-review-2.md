@@ -494,11 +494,20 @@ Diese Punkte stehen im Leitfaden unter „Linux und Windows".
 | Umgebung | Unit | netstandard2.0 | netstandard2.1 | Ende-zu-Ende |
 |---|---|---|---|---|
 | Linux, .NET 10 (lokal) | 461 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
-| Linux, .NET 8 (CI) | CI_LINUX |
-| Windows Server 2022, .NET 8 (CI) | CI_WINDOWS |
+| Linux, .NET 8 (CI) | 461 bestanden, 1 übersprungen | 10 bestanden | 32 bestanden | 52 bestanden |
+| Windows Server 2022, .NET 8 (CI) | 457 bestanden, 5 übersprungen | 10 bestanden | 29 bestanden, 3 übersprungen | nicht ausgeführt |
 
-Unter Windows werden vier Tests übersprungen, die zählen, ob eine Seite den Aussteller ihres
-eigenen Zertifikats abruft (siehe oben), dazu der schon vorher übersprungene Lasttest.
+Unter Windows werden die Tests übersprungen, die in einem Handshake zählen, ob eine Seite einen
+Aussteller abruft (vier in der Unit-Suite, drei in der netstandard2.1-Suite): Dort ruft das
+Betriebssystem für das eigene Zertifikat selbst ab (siehe oben), und mit beiden Seiten auf einem
+Rechner lässt sich nicht trennen, wer gefragt hat. Dass für das Zertifikat einer Gegenstelle
+nichts abgerufen wird, prüft auf allen Plattformen `Validation_DoesNotFetchAnIssuerCertificate`.
+Der fünfte übersprungene Test der Unit-Suite ist der Lasttest, der überall nur auf Anforderung
+läuft.
+
+Zwei Tests hingen an festen Wartezeiten und schlugen in der CI je einmal fehl, ohne dass die
+Bibliothek falsch gehandelt hätte (`HandshakeThatFinishesAfterStop_IsNotServed`,
+`Log_ReportsExpiredSession`). Beide warten jetzt auf das Ereignis statt auf die Uhr.
 
 Der Docker-Harness `interop/` (Go-Implementierung `simonvetter/modbus` v1.6.4 mit Rollen,
 `pymodbus` 3.7.4, je als Server und als Client) lief am 2026-12-23 gegen den aktuellen Stand:
