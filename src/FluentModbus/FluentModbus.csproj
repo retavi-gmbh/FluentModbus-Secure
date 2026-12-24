@@ -5,7 +5,7 @@
          is owned by the original author on nuget.org. The assembly name and namespace stay
          "FluentModbus" for source compatibility. -->
     <PackageId>FluentModbus.Secure</PackageId>
-    <Description>Fork of FluentModbus with Modbus/TCP Security (TLS, mbaps) support. Lightweight Modbus TCP/RTU client and server (Sync/Async). Development project - not production-tested.</Description>
+    <Description>Modbus TCP/RTU client and server (sync/async) with Modbus/TCP Security (mbaps): TLS, mutual X.509 authentication and roles from the client certificate. Fork of FluentModbus; namespace and API are kept. Preview: tested against other implementations, not audited by an independent party.</Description>
     <PackageTags>Modbus ModbusTCP ModbusRTU ModbusSecurity mbaps TLS .NET Standard Windows Linux</PackageTags>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
     <TargetFrameworks>netstandard2.0;netstandard2.1;net8.0</TargetFrameworks>
@@ -41,6 +41,8 @@
 
   <ItemGroup>
     <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <!-- the MIT license asks for its text and the copyright notice in every copy -->
+    <None Include="../../LICENSE.md" Pack="true" PackagePath="/" />
   </ItemGroup>
 
   <ItemGroup>
