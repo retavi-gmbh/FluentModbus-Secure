@@ -16,6 +16,9 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     private (IModbusRtuSerialPort Value, bool IsInternal)? _serialPort;
     private ModbusFrameBuffer _frameBuffer = default!;
 
+    // the earliest time (Stopwatch.GetTimestamp) at which the next frame may be sent
+    private long _silenceEnd;
+
     #endregion
 
     #region Constructors
@@ -38,7 +41,7 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     public override bool IsConnected => _serialPort?.Value.IsOpen ?? false;
 
     /// <summary>
-    /// Gets or sets the serial baud rate. Default is 9600.
+    /// Gets or sets the serial baud rate. Default is 9600. The client also derives the silent interval it keeps between two frames from it (3.5 character times, 1.75 ms above 19200 baud); set it to the baud rate of the line when an externally managed serial port is used, too.
     /// </summary>
     public int BaudRate { get; set; } = 9600;
 
@@ -68,6 +71,11 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
     /// Gets or sets the write timeout in milliseconds. Default is 1000 ms.
     /// </summary>
     public int WriteTimeout { get; set; } = 1000;
+
+    /// <summary>
+    /// Gets or sets the time in milliseconds that passes after a broadcast (unit identifier 0) before the next request is sent. Nobody answers a broadcast, so the devices get this time to process it ("turnaround delay"; the Modbus over serial line specification names 100 to 200 ms as typical). The time is waited for only when the next request follows earlier. Default is 100 ms.
+    /// </summary>
+    public int BroadcastTurnaroundDelay { get; set; } = 100;
 
     #endregion
 
@@ -199,10 +207,16 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
         _frameBuffer.Writer.Write(crc);
         frameLength = (int)_frameBuffer.Writer.BaseStream.Position;
 
+        // Two frames are separated by a silent interval. Without it the devices on the line take
+        // the end of the previous frame and this request as one frame and drop both.
+        WaitForSilence();
+
         // What is in the input buffer now was received before this request is sent: a response
-        // that came too late, or noise. An RTU frame has no transaction identifier, so it could
-        // not be told from the answer to this request. (IModbusRtuSerialPort has no such
-        // operation, so this is possible for a ModbusRtuSerialPort only.)
+        // that came too late, the answer of a device to a broadcast, or noise. An RTU frame has
+        // no transaction identifier, so it could not be told from the answer to this request.
+        // This comes after the wait, which is time in which such data arrives.
+        // (IModbusRtuSerialPort has no such operation, so this is possible for a
+        // ModbusRtuSerialPort only.)
         if (_serialPort!.Value.Value is IModbusRtuSerialPortInput serialPortInput)
             serialPortInput.DiscardInBuffer();
 
@@ -211,14 +225,28 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
 
         // special case: broadcast (only for write commands)
         if (unitIdentifier == 0)
+        {
+            // Nobody answers a broadcast. When the write returns, the frame is not necessarily
+            // on the line yet, and the devices need time to process it (turnaround delay).
+            StartSilence(GetTransmissionTime(frameLength) + TimeSpan.FromMilliseconds(Math.Max(0, BroadcastTurnaroundDelay)));
+
             return _frameBuffer.Buffer.AsSpan(0, 0);
+        }
 
         // wait for and process response
         frameLength = 0;
 
         while (true)
         {
-            frameLength += _serialPort!.Value.Value.Read(_frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength);
+            var partialLength = _serialPort!.Value.Value.Read(_frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength);
+
+            // A serial port waits until data arrives or its read timeout expires. One that
+            // returns without data reports the timeout this way; reading again would wait
+            // without an end for a device that does not answer.
+            if (partialLength <= 0)
+                throw new TimeoutException(ModbusClientErrorMessage.NoResponse);
+
+            frameLength += partialLength;
 
             // a port that reports more than it was asked for
             if (frameLength > MaxFrameLength)
@@ -232,6 +260,9 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
             if (frameLength == MaxFrameLength)
                 throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
         }
+
+        // the response has just ended
+        StartSilence(TimeSpan.Zero);
 
         var rawFunctionCode = _frameBuffer.Buffer[1];                                   // 01     Function Code
 
@@ -252,24 +283,82 @@ public partial class ModbusRtuClient : ModbusClient, IDisposable
         return _frameBuffer.Buffer.AsSpan(1, frameLength - 3);
     }
 
+    // A character on the line has 11 bits (start bit, 8 data bits, parity or second stop bit, stop bit).
+    private TimeSpan GetTransmissionTime(int byteCount)
+    {
+        var baudRate = BaudRate;
+
+        return baudRate > 0
+            ? TimeSpan.FromSeconds(byteCount * 11.0 / baudRate)
+            : TimeSpan.Zero;
+    }
+
+    // The silent interval between two frames is 3.5 character times; above 19200 baud the
+    // specification fixes it at 1.75 ms (Modbus over serial line V1.02, section 2.5.1.1).
+    private TimeSpan GetSilentInterval()
+    {
+        var baudRate = BaudRate;
+
+        return baudRate > 0 && baudRate <= 19200
+            ? TimeSpan.FromSeconds(3.5 * 11 / baudRate)
+            : TimeSpan.FromMilliseconds(1.75);
+    }
+
+    // The line is busy from now on for 'busyTime' and must be silent for the silent interval after that.
+    private void StartSilence(TimeSpan busyTime)
+    {
+        var silence = busyTime + GetSilentInterval();
+
+        _silenceEnd = System.Diagnostics.Stopwatch.GetTimestamp()
+            + (long)(silence.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+    }
+
+    private TimeSpan GetRemainingSilence()
+    {
+        var remaining = _silenceEnd - System.Diagnostics.Stopwatch.GetTimestamp();
+
+        return remaining > 0
+            ? TimeSpan.FromSeconds((double)remaining / System.Diagnostics.Stopwatch.Frequency)
+            : TimeSpan.Zero;
+    }
+
+    // The timer of the operating system is too coarse for the last milliseconds (up to 16 ms on
+    // Windows): they are waited for in a loop that gives the processor away in between.
+    private static readonly TimeSpan _coarseWaitLimit = TimeSpan.FromMilliseconds(20);
+
+    private void WaitForSilence()
+    {
+        var remaining = GetRemainingSilence();
+
+        if (remaining > _coarseWaitLimit)
+            Thread.Sleep(remaining - _coarseWaitLimit);
+
+        while (GetRemainingSilence() > TimeSpan.Zero)
+            Thread.Yield();
+    }
+
+    private async Task WaitForSilenceAsync(CancellationToken cancellationToken)
+    {
+        var remaining = GetRemainingSilence();
+
+        if (remaining > _coarseWaitLimit)
+            await Task.Delay(remaining - _coarseWaitLimit, cancellationToken).ConfigureAwait(false);
+
+        while (GetRemainingSilence() > TimeSpan.Zero)
+            Thread.Yield();
+    }
+
     #endregion
 
     #region IDisposable
 
-    private bool _disposedValue;
-
     /// <inheritdoc />
     protected virtual void Dispose(bool disposing)
     {
-        if (!_disposedValue)
-        {
-            if (disposing)
-            {
-                Close();
-            }
-
-            _disposedValue = true;
-        }
+        // Not only once: an instance that was connected again after it was disposed of holds a
+        // connection again. Ending a connection that is not there does nothing.
+        if (disposing)
+            Close();
     }
 
     /// <summary>

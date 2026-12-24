@@ -127,8 +127,6 @@ public abstract class ModbusServer : IDisposable
 
     #region Fields
 
-    private Task? _task_process_requests;
-    private readonly ManualResetEventSlim _manualResetEvent;
 
     private readonly Dictionary<byte, byte[]> _inputRegisterBufferMap = new();
     private readonly Dictionary<byte, byte[]> _holdingRegisterBufferMap = new();
@@ -145,6 +143,15 @@ public abstract class ModbusServer : IDisposable
     #endregion
 
     #region Constructors
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="ModbusServer"/> that does not log.
+    /// </summary>
+    /// <param name="isAsynchronous">A boolean which indicates if the server responds to client requests asynchronously (immediately) or synchronously (regularly at fixed events).</param>
+    protected ModbusServer(bool isAsynchronous) : this(isAsynchronous, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance)
+    {
+        //
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="ModbusServer"/>.
@@ -166,8 +173,6 @@ public abstract class ModbusServer : IDisposable
         _holdingRegisterSize = (MaxHoldingRegisterAddress + 1) * 2;
         _coilSize = (MaxCoilAddress + 1 + 7) / 8;
         _discreteInputSize = (MaxDiscreteInputAddress + 1 + 7) / 8;
-
-        _manualResetEvent = new ManualResetEventSlim(false);
 
         UnitIdentifiers = _unitIdentifiers.AsReadOnly();
     }
@@ -235,14 +240,6 @@ public abstract class ModbusServer : IDisposable
     internal bool IsSingleZeroUnitMode => UnitIdentifiers.Count == 1 && UnitIdentifiers[0] == 0;
 
     private protected CancellationTokenSource CTS { get; private set; } = new CancellationTokenSource();
-
-    private protected bool IsReady
-    {
-        get
-        {
-            return !_manualResetEvent.Wait(TimeSpan.Zero);
-        }
-    }
 
     #endregion
 
@@ -373,14 +370,17 @@ public abstract class ModbusServer : IDisposable
     }
 
     /// <summary>
-    /// Serve all available client requests. For synchronous operation only.
+    /// Serve all available client requests. For synchronous operation only. The requests are processed before this method returns, on the thread that calls it and under <see cref="Lock"/>; the events of the server are raised on this thread, too. Sending the responses and receiving the next requests happens in the background.
     /// </summary>
     public void Update()
     {
-        if (IsAsynchronous || !IsReady)
+        if (IsAsynchronous || CTS.IsCancellationRequested)
             return;
 
-        _manualResetEvent.Set();
+        // On the thread of the caller and not on another one that is only woken up here: when
+        // this method returns, the application sees what the requests have written, and nothing
+        // touches the registers behind its back until it calls the method again.
+        ProcessRequests();
     }
 
     /// <summary>
@@ -396,17 +396,10 @@ public abstract class ModbusServer : IDisposable
     /// </summary>
     protected virtual void StopProcessing()
     {
+        // Nothing is waited for here. In synchronous operation the requests are processed by
+        // the thread that calls Update(), so there is no task of the server that could still
+        // be in the middle of a request - and none that a caller holding 'Lock' could block.
         CTS?.Cancel();
-        _manualResetEvent?.Set();
-
-        try
-        {
-            _task_process_requests?.Wait();
-        }
-        catch (Exception)
-        {
-            // the task has ended, cancelled or with an exception
-        }
     }
 
     /// <summary>
@@ -414,29 +407,8 @@ public abstract class ModbusServer : IDisposable
     /// </summary>
     protected virtual void StartProcessing()
     {
+        // In synchronous operation requests are processed only when the application calls Update().
         CTS = new CancellationTokenSource();
-
-        if (!IsAsynchronous)
-        {
-            // Stopping leaves the event set (that is how the previous task was woken up), and
-            // every start begins with a stop. Without this the new task would run once right
-            // away and process a request that has already arrived without Update() being called.
-            _manualResetEvent.Reset();
-
-            // only process requests when it is explicitly triggered
-            _task_process_requests = Task.Run(() =>
-            {
-                _manualResetEvent.Wait(CTS.Token);
-
-                while (!CTS.IsCancellationRequested)
-                {
-                    ProcessRequests();
-
-                    _manualResetEvent.Reset();
-                    _manualResetEvent.Wait(CTS.Token);
-                }
-            }, CTS.Token);
-        }
     }
 
     /// <summary>
@@ -529,23 +501,18 @@ public abstract class ModbusServer : IDisposable
 
     #region IDisposable Support
 
-    private bool _disposedValue = false;
-
     /// <summary>
     /// Disposes the <see cref="ModbusServer"/> and frees all managed and unmanaged resources.
     /// </summary>
     /// <param name="disposing">A value indicating if the finalizer or the dispose method triggered the dispose process.</param>
     protected virtual void Dispose(bool disposing)
     {
-        if (!_disposedValue)
-        {
-            // Stop() and not only StopProcessing(): the listener and the connections of a TCP
-            // server (or the serial port of an RTU server) must not outlive the server object.
-            if (disposing)
-                Stop();
-
-            _disposedValue = true;
-        }
+        // Stop() and not only StopProcessing(): the listener and the connections of a TCP
+        // server (or the serial port of an RTU server) must not outlive the server object.
+        // Not only once: a server that was started again after it was disposed of is stopped
+        // again. Stopping a server that does not run does nothing.
+        if (disposing)
+            Stop();
     }
 
     /// <summary>

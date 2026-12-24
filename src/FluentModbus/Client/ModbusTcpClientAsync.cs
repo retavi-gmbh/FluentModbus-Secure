@@ -175,5 +175,5 @@ public partial class ModbusTcpClient
             ProcessError(functionCode, (ModbusExceptionCode)frameBuffer.Buffer[8]);
 
         return frameBuffer.Buffer.AsMemory(7, frameLength - 7);
-    }    
+    }
 }

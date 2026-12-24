@@ -15,6 +15,9 @@ internal abstract class ModbusRequestHandler : IDisposable
     private Task? _task;
     private volatile bool _isReady;
 
+    // whether a request is being processed right now (it may be the thread that asks)
+    private volatile bool _isProcessing;
+
     #endregion
 
     #region Constructors
@@ -99,13 +102,15 @@ internal abstract class ModbusRequestHandler : IDisposable
     /// </summary>
     public void ProcessRequestAndContinue()
     {
-        if (!IsReady)
+        if (!IsReady || CancellationToken.IsCancellationRequested)
             return;
 
         // not ready before anything else: the request must never be processed twice
         IsReady = false;
 
         int frameLength;
+
+        _isProcessing = true;
 
         try
         {
@@ -116,6 +121,14 @@ internal abstract class ModbusRequestHandler : IDisposable
             OnConnectionFailed(ex);
             return;
         }
+        finally
+        {
+            _isProcessing = false;
+        }
+
+        // the application has stopped the server while the request was processed
+        if (CancellationToken.IsCancellationRequested)
+            return;
 
         Continue(frameLength);
     }
@@ -124,7 +137,16 @@ internal abstract class ModbusRequestHandler : IDisposable
     /// Processes the request in the buffer and writes the response frame into the same buffer.
     /// </summary>
     /// <returns>The length of the response frame, or zero if no response is to be sent.</returns>
-    private int ProcessRequest()
+    protected virtual int ProcessRequest()
+    {
+        return ProcessRequestForUnit();
+    }
+
+    /// <summary>
+    /// Processes the request in the buffer for the unit <see cref="UnitIdentifier"/> names.
+    /// </summary>
+    /// <returns>The length of the response frame, or zero if no response is to be sent.</returns>
+    protected int ProcessRequestForUnit()
     {
         int frameLength;
         Action processingMethod;
@@ -354,7 +376,20 @@ internal abstract class ModbusRequestHandler : IDisposable
                     while (true)
                     {
                         await SendAndReceiveAsync(frameLength).ConfigureAwait(false);
-                        frameLength = ProcessRequest();
+
+                        _isProcessing = true;
+
+                        try
+                        {
+                            frameLength = ProcessRequest();
+                        }
+                        finally
+                        {
+                            _isProcessing = false;
+                        }
+
+                        // the application has stopped the server while the request was processed
+                        CancellationToken.ThrowIfCancellationRequested();
                     }
                 }
                 catch (Exception ex)
@@ -426,8 +461,24 @@ internal abstract class ModbusRequestHandler : IDisposable
         FrameBuffer.Writer.Write((byte)exceptionCode);
     }
 
-    private bool CheckRegisterBounds(ModbusFunctionCode functionCode, ModbusAccessType accessType, ushort address, ushort maxStartingAddress, ushort quantityOfRegisters, ushort maxQuantityOfRegisters)
+    // In the order of the specification (state diagrams of the function codes): the quantity
+    // (exception 03), then the range of addresses (exception 02). The validator of the application
+    // comes last and sees only a request that is well formed.
+    private bool CheckRegisterBounds(ModbusFunctionCode functionCode, ModbusAccessType accessType, ushort address, ushort maxAddress, ushort quantityOfRegisters, ushort maxQuantityOfRegisters)
     {
+        if (quantityOfRegisters <= 0 || quantityOfRegisters > maxQuantityOfRegisters)
+        {
+            WriteExceptionResponse(functionCode, ModbusExceptionCode.IllegalDataValue);
+            return false;
+        }
+
+        // 'maxAddress' is the last address that exists, so a request may end right behind it
+        if (address + quantityOfRegisters > maxAddress + 1)
+        {
+            WriteExceptionResponse(functionCode, ModbusExceptionCode.IllegalDataAddress);
+            return false;
+        }
+
         if (ModbusServer.RequestValidator is not null)
         {
             var result = ModbusServer.RequestValidator(new RequestValidatorArgs
@@ -448,18 +499,6 @@ internal abstract class ModbusRequestHandler : IDisposable
                 WriteExceptionResponse(functionCode, result);
                 return false;
             }
-        }
-
-        if (address < 0 || address + quantityOfRegisters > maxStartingAddress)
-        {
-            WriteExceptionResponse(functionCode, ModbusExceptionCode.IllegalDataAddress);
-            return false;
-        }
-
-        if (quantityOfRegisters <= 0 || quantityOfRegisters > maxQuantityOfRegisters)
-        {
-            WriteExceptionResponse(functionCode, ModbusExceptionCode.IllegalDataValue);
-            return false;
         }
 
         return true;
@@ -492,7 +531,9 @@ internal abstract class ModbusRequestHandler : IDisposable
             }
         }
 
-        ModbusServer.OnRegistersChanged(BufferUnitIdentifier, changedRegisters[..length].ToArray());
+        // a write that changed nothing is no change
+        if (length > 0)
+            ModbusServer.OnRegistersChanged(BufferUnitIdentifier, changedRegisters[..length].ToArray());
     }
 
     // class 0
@@ -528,7 +569,10 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
 
-            var oldValues = ModbusServer.EnableRaisingEvents
+            // read once: the application may switch the events on or off at any time
+            var raiseEvents = ModbusServer.EnableRaisingEvents;
+
+            var oldValues = raiseEvents
                 ? holdingRegisters.Slice(startingAddress, quantityOfRegisters).ToArray()
                 : Array.Empty<short>();
 
@@ -536,7 +580,7 @@ internal abstract class ModbusRequestHandler : IDisposable
 
             newValues.CopyTo(holdingRegisters[startingAddress..]);
 
-            if (ModbusServer.EnableRaisingEvents)
+            if (raiseEvents)
                 DetectChangedRegisters(startingAddress, oldValues, newValues);
 
             FrameBuffer.Writer.Write((byte)ModbusFunctionCode.WriteMultipleRegisters);
@@ -651,9 +695,12 @@ internal abstract class ModbusRequestHandler : IDisposable
         {
             var newValues = FrameBuffer.Reader.ReadBytes(byteCount);
 
+            // read once: the application may switch the events on or off at any time
+            var raiseEvents = ModbusServer.EnableRaisingEvents;
+
             Span<int> changedOutputs = stackalloc int[0];
 
-            if (ModbusServer.EnableRaisingEvents)
+            if (raiseEvents)
                 changedOutputs = stackalloc int[quantityOfOutputs];
 
             var changedOutputsLength = 0;
@@ -666,14 +713,15 @@ internal abstract class ModbusRequestHandler : IDisposable
 
                 var hasChanged = WriteCoil(value, (ushort)(startingAddress + i));
                 
-                if (ModbusServer.EnableRaisingEvents && (hasChanged || ModbusServer.AlwaysRaiseChangedEvent))
+                if (raiseEvents && (hasChanged || ModbusServer.AlwaysRaiseChangedEvent))
                 {
                     changedOutputs[changedOutputsLength] = startingAddress + i;
                     changedOutputsLength++;
                 }
             }
 
-            if (ModbusServer.EnableRaisingEvents)
+            // a write that changed nothing is no change
+            if (changedOutputsLength > 0)
                 ModbusServer.OnCoilsChanged(BufferUnitIdentifier, changedOutputs[..changedOutputsLength].ToArray());
         }
         else
@@ -790,14 +838,17 @@ internal abstract class ModbusRequestHandler : IDisposable
 
         if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, ModbusAccessType.Read, readStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToRead, 0x7D))
         {
-            if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, ModbusAccessType.Write, writeStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToWrite, 0x7B))
+            if (CheckRegisterBounds(ModbusFunctionCode.ReadWriteMultipleRegisters, ModbusAccessType.Write, writeStartingAddress, ModbusServer.MaxHoldingRegisterAddress, quantityToWrite, 0x79))
             {
                 var holdingRegisters = ModbusServer.GetHoldingRegisters(BufferUnitIdentifier);
 
                 // write data (write is performed before read according to spec)
                 var writeData = MemoryMarshal.Cast<byte, short>(FrameBuffer.Reader.ReadBytes(writeByteCount).AsSpan());
 
-                var oldValues = ModbusServer.EnableRaisingEvents
+                // read once: the application may switch the events on or off at any time
+                var raiseEvents = ModbusServer.EnableRaisingEvents;
+
+                var oldValues = raiseEvents
                     ? holdingRegisters.Slice(writeStartingAddress, quantityToWrite).ToArray()
                     : Array.Empty<short>();
 
@@ -805,7 +856,7 @@ internal abstract class ModbusRequestHandler : IDisposable
 
                 newValues.CopyTo(holdingRegisters[writeStartingAddress..]);
 
-                if (ModbusServer.EnableRaisingEvents)
+                if (raiseEvents)
                     DetectChangedRegisters(writeStartingAddress, oldValues, newValues);
 
                 // read data
@@ -840,13 +891,31 @@ internal abstract class ModbusRequestHandler : IDisposable
                 // into a buffer that already belongs to someone else.
                 var hasEnded = true;
 
-                try
+                // A caller that holds the lock of the server cannot wait for the task: the task
+                // needs that lock to process a request, and the caller may even be the task
+                // itself (the application stops the server in one of its events, or between
+                // two calls under the lock). The buffer is then left to the garbage collector.
+                if (Monitor.IsEntered(ModbusServer.Lock))
                 {
-                    hasEnded = _task is null || _task.Wait(_taskEndTimeout);
+                    hasEnded = (_task is null || _task.IsCompleted) && !_isProcessing;
                 }
-                catch (Exception)
+                else
                 {
-                    // the task has ended with an exception
+                    // A request is processed under the lock. One that is being processed right
+                    // now is completed first; after the cancellation no other one is started.
+                    lock (ModbusServer.Lock)
+                    {
+                        //
+                    }
+
+                    try
+                    {
+                        hasEnded = _task is null || _task.Wait(_taskEndTimeout);
+                    }
+                    catch (Exception)
+                    {
+                        // the task has ended with an exception
+                    }
                 }
 
                 if (hasEnded)

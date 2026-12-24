@@ -322,7 +322,8 @@ public partial class ModbusTcpServer : ModbusServer
                         reason = 1;
 
                     // there was no request received within the specified timeout
-                    else if (requestHandler.LastRequest.Elapsed > ConnectionTimeout)
+                    // (a negative timeout, like Timeout.InfiniteTimeSpan, means that there is none)
+                    else if (ConnectionTimeout >= TimeSpan.Zero && requestHandler.LastRequest.Elapsed > ConnectionTimeout)
                         reason = 2;
 
                     else
@@ -701,11 +702,17 @@ public partial class ModbusTcpServer : ModbusServer
 
         base.StartProcessing();
 
+        var start = new StartState(provider: null, leaveOpen: true, secureUpgrade: null, maxPendingHandshakes: 0, maxPendingHandshakesPerAddress: 0, CTS.Token);
+
         lock (Lock)
         {
-            _start = new StartState(provider: null, leaveOpen: true, secureUpgrade: null, maxPendingHandshakes: 0, maxPendingHandshakesPerAddress: 0, CTS.Token);
+            _start = start;
             RequestHandlers.Add(new ModbusTcpRequestHandler(tcpClient, this, Logger));
         }
+
+        // Also this one connection ends when its client is gone or has been silent for longer
+        // than the connection timeout, and is taken out of the count then.
+        _ = Task.Run(() => RemoveClientsAsync(start));
     }
 
     /// <summary>

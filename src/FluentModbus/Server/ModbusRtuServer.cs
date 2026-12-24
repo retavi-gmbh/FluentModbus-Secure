@@ -144,9 +144,6 @@ public class ModbusRtuServer : ModbusServer
     /// <param name="serialPort">The serial port to be used.</param>
     public void Start(IModbusRtuSerialPort serialPort)
     {
-        // also for a port the application provides: IsConnected reports its state
-        _serialPort = serialPort;
-
         /* According to the spec (https://www.modbus.org/docs/Modbus_over_serial_line_V1_02.pdf), 
             * section 2.5.1 RTU Transmission Mode: "... the use of no parity requires 2 stop bits."
             * Remove this check to improve compatibility (#56).
@@ -155,32 +152,58 @@ public class ModbusRtuServer : ModbusServer
         //if (Parity == Parity.None && StopBits != StopBits.Two)
         //    throw new InvalidOperationException(ErrorMessage.Modbus_NoParityRequiresTwoStopBits);
 
+        // ends the previous start: its handler must not go on answering on the previous port
         base.StopProcessing();
+        DisposeRequestHandler();
+
+        _serialPort = serialPort;
+
         base.StartProcessing();
 
-        RequestHandler = new ModbusRtuRequestHandler(serialPort, this, Logger);
+        // The token and the handler of this start. 'CTS' and 'RequestHandler' are replaced when
+        // the server is started again.
+        var token = CTS.Token;
+        var requestHandler = new ModbusRtuRequestHandler(serialPort, this, Logger);
 
-        // remove clients asynchronously
+        lock (Lock)
+            RequestHandler = requestHandler;
+
+        // A handler that has failed (the serial port is gone) ends this start.
         /* https://stackoverflow.com/questions/2782802/can-net-task-instances-go-out-of-scope-during-run */
-        Task.Run(async () =>
+        _ = Task.Run(async () =>
         {
-            while (!CTS.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
-                lock (Lock)
+                if (requestHandler.CancellationToken.IsCancellationRequested)
                 {
-                    if (// This condition may become true if an external SerialPort is used 
-                        // and the user set a custom read timeout.
-                        // This should be the only cause but since "ReceiveRequestAsync" is never
-                        // awaited, the actual cause may be different.
-                        RequestHandler.CancellationToken.IsCancellationRequested)
+                    lock (Lock)
                     {
-                        StopProcessing();
+                        // only if the server has not been started again in the meantime
+                        if (ReferenceEquals(RequestHandler, requestHandler))
+                            StopProcessing();
                     }
+
+                    return;
                 }
 
-                await Task.Delay(TimeSpan.FromSeconds(1));
+                try { await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
             }
-        }, CTS.Token);
+        });
+    }
+
+    private void DisposeRequestHandler()
+    {
+        ModbusRtuRequestHandler? requestHandler;
+
+        lock (Lock)
+        {
+            requestHandler = RequestHandler;
+            RequestHandler = null;
+        }
+
+        // outside the lock: Dispose() waits for the task of the handler
+        requestHandler?.Dispose();
     }
 
     /// <summary>
@@ -190,7 +213,7 @@ public class ModbusRtuServer : ModbusServer
     {
         base.StopProcessing();
 
-        RequestHandler?.Dispose();
+        DisposeRequestHandler();
     }
     /// <summary>
     /// Dynamically adds a new unit to the server.

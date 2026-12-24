@@ -1,4 +1,5 @@
 ﻿using System.Collections;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace FluentModbus;
@@ -130,31 +131,61 @@ public abstract partial class ModbusClient
         ValidateWriteResponse(response.Span, unitIdentifier, address, valueOrQuantity);
     }
 
-    private ushort ConvertSize<T>(ushort count)
+    // The limits of the Modbus application protocol (V1.1b3): a PDU has at most 253 bytes.
+    private const int MaxReadRegisters = 125;
+    private const int MaxWriteRegisters = 123;
+    private const int MaxReadWriteRegisters = 121;
+    private const int MaxReadBits = 2000;
+    private const int MaxWriteBits = 1968;
+
+    // The number of registers that hold 'count' values of type T. The size of T is its size in
+    // memory, which is what the bytes of a response are reinterpreted as (Marshal.SizeOf differs
+    // from it for bool and char and is not defined for an enumeration).
+    private ushort ConvertSize<T>(int count)
     {
-        var size = typeof(T) == typeof(bool) ? 1 : Marshal.SizeOf<T>();
-        size = count * size;
+        var size = (long)count * Unsafe.SizeOf<T>();
 
-        if (size % 2 != 0)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_QuantityMustBePositiveInteger);
+        if (count <= 0 || size % 2 != 0)
+            throw new ArgumentOutOfRangeException(nameof(count), count, ErrorMessage.ModbusClient_QuantityMustBePositiveInteger);
 
-        var quantity = (ushort)(size / 2);
+        // more than a request can carry anyway; the limit of the function code is checked where the frame is built
+        if (size / 2 > ushort.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(count), count, string.Format(ModbusClientErrorMessage.QuantityOutOfRange, MaxReadRegisters));
 
-        return quantity;
+        return (ushort)(size / 2);
+    }
+
+    // A request is checked before it is sent: a quantity that does not fit into its field of the
+    // frame would be cut off there, and the request would ask for something else than the caller did.
+    private static void CheckQuantity(int quantity, int maximum, string parameterName)
+    {
+        if (quantity < 1 || quantity > maximum)
+            throw new ArgumentOutOfRangeException(parameterName, quantity, string.Format(ModbusClientErrorMessage.QuantityOutOfRange, maximum));
+    }
+
+    // The bytes of the values as they are sent. The values of the caller are left as they are.
+    private byte[] GetBytes<T>(T[] dataset) where T : unmanaged
+    {
+        var bytes = MemoryMarshal.AsBytes(dataset.AsSpan()).ToArray();
+
+        if (SwapBytes)
+            ModbusUtils.SwitchEndianness<T>(MemoryMarshal.Cast<byte, T>(bytes.AsSpan()));
+
+        return bytes;
     }
 
     private byte ConvertUnitIdentifier(int unitIdentifier)
     {
         if (!(0 <= unitIdentifier && unitIdentifier <= byte.MaxValue))
-            throw new Exception(ErrorMessage.ModbusClient_InvalidUnitIdentifier);
+            throw new ArgumentOutOfRangeException(nameof(unitIdentifier), unitIdentifier, ErrorMessage.ModbusClient_InvalidUnitIdentifier);
 
         return (byte)unitIdentifier;
     }
 
-    private ushort ConvertUshort(int value)
+    private ushort ConvertUshort(int value, string parameterName)
     {
         if (!(0 <= value && value <= ushort.MaxValue))
-            throw new Exception(ErrorMessage.Modbus_InvalidValueUShort);
+            throw new ArgumentOutOfRangeException(parameterName, value, ErrorMessage.Modbus_InvalidValueUShort);
 
         return (ushort)value;
     }
@@ -173,11 +204,10 @@ public abstract partial class ModbusClient
     public Span<T> ReadHoldingRegisters<T>(int unitIdentifier, int startingAddress, int count) where T : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var count_converted = ConvertUshort(count);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
 
         var dataset = MemoryMarshal.Cast<byte, T>(
-            ReadHoldingRegisters(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count_converted)));
+            ReadHoldingRegisters(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count)));
 
         if (SwapBytes)
             ModbusUtils.SwitchEndianness(dataset);
@@ -193,6 +223,8 @@ public abstract partial class ModbusClient
     /// <param name="quantity">The number of holding registers (16 bit per register) to read.</param>
     public Span<byte> ReadHoldingRegisters(byte unitIdentifier, ushort startingAddress, ushort quantity)
     {
+        CheckQuantity(quantity, MaxReadRegisters, nameof(quantity));
+
         var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.ReadHoldingRegisters, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.ReadHoldingRegisters);              // 07     Function Code
@@ -224,12 +256,9 @@ public abstract partial class ModbusClient
     public void WriteMultipleRegisters<T>(int unitIdentifier, int startingAddress, T[] dataset) where T : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
 
-        if (SwapBytes)
-            ModbusUtils.SwitchEndianness(dataset.AsSpan());
-
-        WriteMultipleRegisters(unitIdentifier_converted, startingAddress_converted, MemoryMarshal.Cast<T, byte>(dataset).ToArray());
+        WriteMultipleRegisters(unitIdentifier_converted, startingAddress_converted, GetBytes(dataset));
     }
 
     /// <summary>
@@ -241,9 +270,11 @@ public abstract partial class ModbusClient
     public void WriteMultipleRegisters(byte unitIdentifier, ushort startingAddress, byte[] dataset)
     {
         if (dataset.Length < 2 || dataset.Length % 2 != 0)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
+            throw new ArgumentOutOfRangeException(nameof(dataset), ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
 
         var quantity = dataset.Length / 2;
+
+        CheckQuantity(quantity, MaxWriteRegisters, nameof(dataset));
 
         var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.WriteMultipleRegisters, writer =>
         {
@@ -279,9 +310,11 @@ public abstract partial class ModbusClient
     /// <param name="quantity">The number of coils to read.</param>
     public Span<byte> ReadCoils(int unitIdentifier, int startingAddress, int quantity)
     {
+        CheckQuantity(quantity, MaxReadBits, nameof(quantity));
+
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var quantity_converted = ConvertUshort(quantity);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
+        var quantity_converted = ConvertUshort(quantity, nameof(quantity));
 
         var buffer = TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.ReadCoils, writer =>
         {
@@ -312,9 +345,11 @@ public abstract partial class ModbusClient
     /// <param name="quantity">The number of discrete inputs to read.</param>
     public Span<byte> ReadDiscreteInputs(int unitIdentifier, int startingAddress, int quantity)
     {
+        CheckQuantity(quantity, MaxReadBits, nameof(quantity));
+
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var quantity_converted = ConvertUshort(quantity);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
+        var quantity_converted = ConvertUshort(quantity, nameof(quantity));
 
         var buffer = TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.ReadDiscreteInputs, writer =>
         {
@@ -347,11 +382,10 @@ public abstract partial class ModbusClient
     public Span<T> ReadInputRegisters<T>(int unitIdentifier, int startingAddress, int count) where T : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var count_converted = ConvertUshort(count);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
 
         var dataset = MemoryMarshal.Cast<byte, T>(
-            ReadInputRegisters(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count_converted)));
+            ReadInputRegisters(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count)));
 
         if (SwapBytes)
             ModbusUtils.SwitchEndianness(dataset);
@@ -367,6 +401,8 @@ public abstract partial class ModbusClient
     /// <param name="quantity">The number of input registers (16 bit per register) to read.</param>
     public Span<byte> ReadInputRegisters(byte unitIdentifier, ushort startingAddress, ushort quantity)
     {
+        CheckQuantity(quantity, MaxReadRegisters, nameof(quantity));
+
         var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.ReadInputRegisters, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.ReadInputRegisters);                // 07     Function Code
@@ -397,7 +433,7 @@ public abstract partial class ModbusClient
     public void WriteSingleCoil(int unitIdentifier, int registerAddress, bool value)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var registerAddress_converted = ConvertUshort(registerAddress);
+        var registerAddress_converted = ConvertUshort(registerAddress, nameof(registerAddress));
 
         var buffer = TransceiveFrame(unitIdentifier_converted, ModbusFunctionCode.WriteSingleCoil, writer =>
         {
@@ -427,7 +463,7 @@ public abstract partial class ModbusClient
     public void WriteSingleRegister(int unitIdentifier, int registerAddress, short value)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var registerAddress_converted = ConvertUshort(registerAddress);
+        var registerAddress_converted = ConvertUshort(registerAddress, nameof(registerAddress));
 
         if (SwapBytes)
             value = ModbusUtils.SwitchEndianness(value);
@@ -444,7 +480,7 @@ public abstract partial class ModbusClient
     public void WriteSingleRegister(int unitIdentifier, int registerAddress, ushort value)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var registerAddress_converted = ConvertUshort(registerAddress);
+        var registerAddress_converted = ConvertUshort(registerAddress, nameof(registerAddress));
 
         if (SwapBytes)
             value = ModbusUtils.SwitchEndianness(value);
@@ -461,7 +497,7 @@ public abstract partial class ModbusClient
     public void WriteSingleRegister(byte unitIdentifier, ushort registerAddress, byte[] value)
     {
         if (value.Length != 2)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeEqualToTwo);
+            throw new ArgumentOutOfRangeException(nameof(value), ErrorMessage.ModbusClient_ArrayLengthMustBeEqualToTwo);
 
         var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.WriteSingleRegister, writer =>
         {
@@ -489,8 +525,11 @@ public abstract partial class ModbusClient
     public void WriteMultipleCoils(int unitIdentifier, int startingAddress, bool[] values)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
         var quantityOfOutputs = values.Length;
+
+        CheckQuantity(quantityOfOutputs, MaxWriteBits, nameof(values));
+
         var byteCount = (quantityOfOutputs + 7) / 8;
         var convertedData = new byte[byteCount];
 
@@ -562,15 +601,11 @@ public abstract partial class ModbusClient
                                                                                                                                                                             where TWrite : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var readStartingAddress_converted = ConvertUshort(readStartingAddress);
-        var readCount_converted = ConvertUshort(readCount);
-        var writeStartingAddress_converted = ConvertUshort(writeStartingAddress);
+        var readStartingAddress_converted = ConvertUshort(readStartingAddress, nameof(readStartingAddress));
+        var writeStartingAddress_converted = ConvertUshort(writeStartingAddress, nameof(writeStartingAddress));
 
-        if (SwapBytes)
-            ModbusUtils.SwitchEndianness(dataset.AsSpan());
-
-        var readQuantity = ConvertSize<TRead>(readCount_converted);
-        var byteData = MemoryMarshal.Cast<TWrite, byte>(dataset).ToArray();
+        var readQuantity = ConvertSize<TRead>(readCount);
+        var byteData = GetBytes(dataset);
 
         var dataset2 = MemoryMarshal.Cast<byte, TRead>(ReadWriteMultipleRegisters(unitIdentifier_converted, readStartingAddress_converted, readQuantity, writeStartingAddress_converted, byteData));
 
@@ -591,9 +626,12 @@ public abstract partial class ModbusClient
     public Span<byte> ReadWriteMultipleRegisters(byte unitIdentifier, ushort readStartingAddress, ushort readQuantity, ushort writeStartingAddress, byte[] dataset)
     {
         if (dataset.Length < 2 || dataset.Length % 2 != 0)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
+            throw new ArgumentOutOfRangeException(nameof(dataset), ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
 
         var writeQuantity = dataset.Length / 2;
+
+        CheckQuantity(readQuantity, MaxReadRegisters, nameof(readQuantity));
+        CheckQuantity(writeQuantity, MaxReadWriteRegisters, nameof(dataset));
 
         var buffer = TransceiveFrame(unitIdentifier, ModbusFunctionCode.ReadWriteMultipleRegisters, writer =>
         {

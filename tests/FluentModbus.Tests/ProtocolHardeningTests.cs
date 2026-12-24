@@ -530,8 +530,10 @@ public class ProtocolHardeningTests : IClassFixture<XUnitFixture>
         lock (server.Lock)
             server.GetHoldingRegisters(1)[5] = 0;
 
-        // FC 6 with the address only, but a correct CRC
+        // FC 6 with the address only, but a correct CRC. The frame is shorter than its function
+        // code requires, so it is the silence behind it that makes it a frame.
         serialPort.Send(RtuFrame(0x01, 0x06, 0x00, 0x05));
+        serialPort.SendReadTimeout();
         var response = serialPort.Receive(TimeSpan.FromSeconds(3));
 
         Assert.NotNull(response);

@@ -166,5 +166,5 @@ public partial class ModbusRtuOverTcpClient
             ProcessError(functionCode, (ModbusExceptionCode)frameBuffer.Buffer[2]);
 
         return frameBuffer.Buffer.AsMemory(1, frameLength - 3);
-    }    
+    }
 }

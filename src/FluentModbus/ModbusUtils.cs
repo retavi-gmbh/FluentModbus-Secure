@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -35,7 +37,7 @@ internal static class ModbusUtils
             var port = (uint)defaultPort;
 
             if (addressLength == value.Length ||
-                (uint.TryParse(value[(addressLength + 1)..].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out port) && port <= 65536))
+                (uint.TryParse(value[(addressLength + 1)..].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out port) && port <= 65535))
 
             {
                 result = new IPEndPoint(address, (int)port);
@@ -48,9 +50,51 @@ internal static class ModbusUtils
         return false;
     }
 
+    // Connects within the timeout. A failure is reported as what it is (a SocketException), not
+    // wrapped into the AggregateException of the task that is waited for, and a connection attempt
+    // that takes too long as a TimeoutException.
+    public static void Connect(TcpClient tcpClient, IPEndPoint remoteEndpoint, int timeout)
+    {
+        var connectTask = tcpClient.ConnectAsync(remoteEndpoint.Address, remoteEndpoint.Port);
+        bool isCompleted;
+
+        try
+        {
+            isCompleted = connectTask.Wait(timeout);
+        }
+        catch (AggregateException ex) when (ex.InnerExceptions.Count == 1)
+        {
+            ExceptionDispatchInfo.Capture(ex.InnerExceptions[0]).Throw();
+            throw;
+        }
+
+        if (!isCompleted)
+        {
+            // the attempt is given up; how it ends is of no interest any more
+            _ = connectTask.ContinueWith(
+                task => _ = task.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            throw new TimeoutException(ErrorMessage.ModbusClient_TcpConnectTimeout);
+        }
+    }
+
     public static ushort CalculateCRC(Memory<byte> buffer)
     {
-        var span = buffer.Span;
+        return CalculateCRC((ReadOnlySpan<byte>)buffer.Span);
+    }
+
+    // An array converts to Memory<byte> and to ReadOnlySpan<byte> alike; before C# 14 the
+    // compiler cannot choose between the two without this overload.
+    public static ushort CalculateCRC(byte[] buffer)
+    {
+        return CalculateCRC((ReadOnlySpan<byte>)buffer);
+    }
+
+    public static ushort CalculateCRC(ReadOnlySpan<byte> span)
+    {
         ushort crc = 0xFFFF;
 
         foreach (var value in span)
@@ -74,39 +118,123 @@ internal static class ModbusUtils
         return crc;
     }
 
-    public static bool DetectRequestFrame(byte unitIdentifier, Memory<byte> frame)
+    // The longest frame on a serial line: unit identifier, PDU of up to 253 bytes and CRC.
+    public const int MaxRtuFrameLength = 256;
+
+    public static bool HasValidCrc(ReadOnlySpan<byte> frame)
     {
-#warning This method should be improved by validating the total length against the expected length depending on the function code
-        /* Correct response frame (min. 4 bytes)
-         * 00 Unit Identifier
-         * 01 Function Code
-         * (0..x bytes - depends on function code)
-         * n-1 CRC Byte 1
-         * n   CRC Byte 2
-         */
-
-        var span = frame.Span;
-
-        if (span.Length < 4)
+        if (frame.Length < 4 || frame.Length > MaxRtuFrameLength)
             return false;
 
-        if (unitIdentifier != 255) // 255 means "skip unit identifier check"
-        {
-            var newUnitIdentifier = span[0];
+        var crc = CalculateCRC(frame.Slice(0, frame.Length - 2));
 
-            if (newUnitIdentifier != unitIdentifier)
-                return false;
+        return frame[frame.Length - 2] == (byte)crc && frame[frame.Length - 1] == (byte)(crc >> 8);
+    }
+
+    // The length of the request frame that starts at the beginning of 'data', taken from its
+    // function code: a positive length, 0 if more bytes are needed to tell, and -1 if the
+    // bytes are not the start of a request this server knows the length of.
+    private static int GetRequestFrameLength(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 2)
+            return 0;
+
+        int quantity;
+        int byteCount;
+
+        switch ((ModbusFunctionCode)data[1])
+        {
+            // unit identifier, function code, two fields of two bytes, CRC
+            case ModbusFunctionCode.ReadCoils:
+            case ModbusFunctionCode.ReadDiscreteInputs:
+            case ModbusFunctionCode.ReadHoldingRegisters:
+            case ModbusFunctionCode.ReadInputRegisters:
+            case ModbusFunctionCode.WriteSingleCoil:
+            case ModbusFunctionCode.WriteSingleRegister:
+                return 8;
+
+            // The byte count says how long the frame is. It must fit the quantity: otherwise
+            // these bytes are something else (the response of another device, for example),
+            // and a byte count taken from it would make the server wait for a frame that
+            // never ends.
+            case ModbusFunctionCode.WriteMultipleCoils:
+                if (data.Length < 7)
+                    return 0;
+
+                quantity = data[4] << 8 | data[5];
+                byteCount = data[6];
+
+                return quantity >= 1 && quantity <= 0x7B0 && byteCount == (quantity + 7) / 8 ? 9 + byteCount : -1;
+
+            case ModbusFunctionCode.WriteMultipleRegisters:
+                if (data.Length < 7)
+                    return 0;
+
+                quantity = data[4] << 8 | data[5];
+                byteCount = data[6];
+
+                return quantity >= 1 && quantity <= 0x7B && byteCount == quantity * 2 ? 9 + byteCount : -1;
+
+            case ModbusFunctionCode.ReadWriteMultipleRegisters:
+                if (data.Length < 11)
+                    return 0;
+
+                quantity = data[8] << 8 | data[9];
+                byteCount = data[10];
+
+                return quantity >= 1 && quantity <= 0x79 && byteCount == quantity * 2 ? 13 + byteCount : -1;
+
+            default:
+                return -1;
+        }
+    }
+
+    /// <summary>
+    /// Looks for a request frame in what a serial line has delivered. A frame on a serial line has
+    /// no length field, and the silence that separates two frames is not visible through a serial
+    /// port. The frame is therefore recognized by the length its function code implies and by its
+    /// CRC; bytes that cannot be the start of a frame (noise, the responses of other devices on
+    /// the line) are skipped one by one until a frame is found again.
+    /// </summary>
+    /// <param name="data">The received bytes.</param>
+    /// <param name="start">The number of bytes at the beginning of <paramref name="data"/> that belong to no frame and are to be dropped.</param>
+    /// <param name="length">The length of the frame that starts at <paramref name="start"/>.</param>
+    /// <returns><see langword="true"/> if a frame was found; <see langword="false"/> if more data is needed.</returns>
+    public static bool TryFindRequestFrame(ReadOnlySpan<byte> data, out int start, out int length)
+    {
+        for (start = 0; ; start++)
+        {
+            var rest = data.Slice(start);
+
+            // too short for a frame: unit identifier, function code and CRC
+            if (rest.Length < 4)
+                break;
+
+            var expectedLength = GetRequestFrameLength(rest);
+
+            if (expectedLength > 0 && rest.Length >= expectedLength && HasValidCrc(rest.Slice(0, expectedLength)))
+            {
+                length = expectedLength;
+                return true;
+            }
+
+            // the start of a request that is not complete yet
+            if (expectedLength == 0 || (expectedLength > 0 && rest.Length < expectedLength))
+                break;
+
+            // Something with a valid CRC that is not a request of the expected length: a request
+            // with another function code or a malformed one (both are answered with an exception
+            // response), or a frame that is not meant for this server.
+            if (HasValidCrc(rest))
+            {
+                length = rest.Length;
+                return true;
+            }
         }
 
-        // CRC check
-        var crcBytes = span.Slice(span.Length - 2, 2);
-        var actualCRC = unchecked((ushort)((crcBytes[1] << 8) + crcBytes[0]));
-        var expectedCRC = CalculateCRC(frame[..^2]);
+        length = 0;
 
-        if (actualCRC != expectedCRC)
-            return false;
-
-        return true;
+        return false;
     }
 
     public static bool DetectResponseFrame(byte unitIdentifier, Memory<byte> frame)
@@ -255,7 +383,8 @@ internal static class ModbusUtils
 
     public static void SwitchEndianness<T>(Span<T> dataset) where T : unmanaged
     {
-        var size = Marshal.SizeOf<T>();
+        // the size in memory: Marshal.SizeOf differs from it for bool and char and is not defined for an enumeration
+        var size = Unsafe.SizeOf<T>();
         var dataset_bytes = MemoryMarshal.Cast<T, byte>(dataset);
 
         for (int i = 0; i < dataset_bytes.Length; i += size)

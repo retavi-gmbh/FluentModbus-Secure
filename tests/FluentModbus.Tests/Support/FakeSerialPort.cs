@@ -43,9 +43,12 @@ public class FakeSerialPort : IModbusRtuSerialPort
     public int Read(byte[] buffer, int offset, int count)
     {
         _autoResetEvent.WaitOne();
-        Buffer.BlockCopy(_buffer, 0, buffer, offset, count);
+        // what was written, and not more than the caller asked for
+        var length = Math.Min(_length, count);
 
-        return _length;
+        Buffer.BlockCopy(_buffer, 0, buffer, offset, length);
+
+        return length;
     }
 
     public async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)

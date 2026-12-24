@@ -168,8 +168,8 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
 
         try
         {
-            if (remoteEndpoint is not null && !tcpClient.ConnectAsync(remoteEndpoint.Address, remoteEndpoint.Port).Wait(ConnectTimeout))
-                throw new Exception(ErrorMessage.ModbusClient_TcpConnectTimeout);
+            if (remoteEndpoint is not null)
+                ModbusUtils.Connect(tcpClient, remoteEndpoint, ConnectTimeout);
 
             // Why no method signature with NetworkStream only and then set the timeouts 
             // in the Connect method like for the RTU client?
@@ -405,20 +405,13 @@ public partial class ModbusRtuOverTcpClient : ModbusClient, IDisposable
 
     #region IDisposable
 
-    private bool _disposedValue;
-
     /// <inheritdoc />
     protected virtual void Dispose(bool disposing)
     {
-        if (!_disposedValue)
-        {
-            if (disposing)
-            {
-                Disconnect();
-            }
-
-            _disposedValue = true;
-        }
+        // Not only once: an instance that was connected again after it was disposed of holds a
+        // connection again. Ending a connection that is not there does nothing.
+        if (disposing)
+            Disconnect();
     }
 
     /// <summary>

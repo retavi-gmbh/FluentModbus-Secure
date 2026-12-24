@@ -30,11 +30,10 @@ public abstract partial class ModbusClient
     public async Task<Memory<T>> ReadHoldingRegistersAsync<T>(int unitIdentifier, int startingAddress, int count, CancellationToken cancellationToken = default) where T : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var count_converted = ConvertUshort(count);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
 
         var dataset = SpanExtensions.Cast<byte, T>(await 
-            ReadHoldingRegistersAsync(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count_converted), cancellationToken).ConfigureAwait(false));
+            ReadHoldingRegistersAsync(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count), cancellationToken).ConfigureAwait(false));
 
         if (SwapBytes)
             ModbusUtils.SwitchEndianness(dataset);
@@ -51,6 +50,8 @@ public abstract partial class ModbusClient
     /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
     public async Task<Memory<byte>> ReadHoldingRegistersAsync(byte unitIdentifier, ushort startingAddress, ushort quantity, CancellationToken cancellationToken = default)
     {
+        CheckQuantity(quantity, MaxReadRegisters, nameof(quantity));
+
         var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.ReadHoldingRegisters, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.ReadHoldingRegisters);              // 07     Function Code
@@ -83,12 +84,9 @@ public abstract partial class ModbusClient
     public async Task WriteMultipleRegistersAsync<T>(int unitIdentifier, int startingAddress, T[] dataset, CancellationToken cancellationToken = default) where T : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
 
-        if (SwapBytes)
-            ModbusUtils.SwitchEndianness(dataset.AsSpan());
-
-        await WriteMultipleRegistersAsync(unitIdentifier_converted, startingAddress_converted, MemoryMarshal.Cast<T, byte>(dataset).ToArray(), cancellationToken).ConfigureAwait(false);
+        await WriteMultipleRegistersAsync(unitIdentifier_converted, startingAddress_converted, GetBytes(dataset), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -101,9 +99,11 @@ public abstract partial class ModbusClient
     public async Task WriteMultipleRegistersAsync(byte unitIdentifier, ushort startingAddress, byte[] dataset, CancellationToken cancellationToken = default)
     {
         if (dataset.Length < 2 || dataset.Length % 2 != 0)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
+            throw new ArgumentOutOfRangeException(nameof(dataset), ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
 
         var quantity = dataset.Length / 2;
+
+        CheckQuantity(quantity, MaxWriteRegisters, nameof(dataset));
 
         var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.WriteMultipleRegisters, writer =>
         {
@@ -138,9 +138,11 @@ public abstract partial class ModbusClient
     /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
     public async Task<Memory<byte>> ReadCoilsAsync(int unitIdentifier, int startingAddress, int quantity, CancellationToken cancellationToken = default)
     {
+        CheckQuantity(quantity, MaxReadBits, nameof(quantity));
+
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var quantity_converted = ConvertUshort(quantity);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
+        var quantity_converted = ConvertUshort(quantity, nameof(quantity));
 
         var buffer = await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.ReadCoils, writer =>
         {
@@ -172,9 +174,11 @@ public abstract partial class ModbusClient
     /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
     public async Task<Memory<byte>> ReadDiscreteInputsAsync(int unitIdentifier, int startingAddress, int quantity, CancellationToken cancellationToken = default)
     {
+        CheckQuantity(quantity, MaxReadBits, nameof(quantity));
+
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var quantity_converted = ConvertUshort(quantity);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
+        var quantity_converted = ConvertUshort(quantity, nameof(quantity));
 
         var buffer = await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.ReadDiscreteInputs, writer =>
         {
@@ -208,11 +212,10 @@ public abstract partial class ModbusClient
     public async Task<Memory<T>> ReadInputRegistersAsync<T>(int unitIdentifier, int startingAddress, int count, CancellationToken cancellationToken = default) where T : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
-        var count_converted = ConvertUshort(count);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
 
         var dataset = SpanExtensions.Cast<byte, T>(await 
-            ReadInputRegistersAsync(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count_converted), cancellationToken).ConfigureAwait(false));
+            ReadInputRegistersAsync(unitIdentifier_converted, startingAddress_converted, ConvertSize<T>(count), cancellationToken).ConfigureAwait(false));
 
         if (SwapBytes)
             ModbusUtils.SwitchEndianness(dataset);
@@ -229,6 +232,8 @@ public abstract partial class ModbusClient
     /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
     public async Task<Memory<byte>> ReadInputRegistersAsync(byte unitIdentifier, ushort startingAddress, ushort quantity, CancellationToken cancellationToken = default)
     {
+        CheckQuantity(quantity, MaxReadRegisters, nameof(quantity));
+
         var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.ReadInputRegisters, writer =>
         {
             writer.Write((byte)ModbusFunctionCode.ReadInputRegisters);                // 07     Function Code
@@ -260,7 +265,7 @@ public abstract partial class ModbusClient
     public async Task WriteSingleCoilAsync(int unitIdentifier, int registerAddress, bool value, CancellationToken cancellationToken = default)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var registerAddress_converted = ConvertUshort(registerAddress);
+        var registerAddress_converted = ConvertUshort(registerAddress, nameof(registerAddress));
 
         var buffer = await TransceiveFrameAsync(unitIdentifier_converted, ModbusFunctionCode.WriteSingleCoil, writer =>
         {
@@ -291,7 +296,7 @@ public abstract partial class ModbusClient
     public async Task WriteSingleRegisterAsync(int unitIdentifier, int registerAddress, short value, CancellationToken cancellationToken = default)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var registerAddress_converted = ConvertUshort(registerAddress);
+        var registerAddress_converted = ConvertUshort(registerAddress, nameof(registerAddress));
 
         if (SwapBytes)
             value = ModbusUtils.SwitchEndianness(value);
@@ -309,7 +314,7 @@ public abstract partial class ModbusClient
     public async Task WriteSingleRegisterAsync(int unitIdentifier, int registerAddress, ushort value, CancellationToken cancellationToken = default)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var registerAddress_converted = ConvertUshort(registerAddress);
+        var registerAddress_converted = ConvertUshort(registerAddress, nameof(registerAddress));
 
         if (SwapBytes)
             value = ModbusUtils.SwitchEndianness(value);
@@ -327,7 +332,7 @@ public abstract partial class ModbusClient
     public async Task WriteSingleRegisterAsync(byte unitIdentifier, ushort registerAddress, byte[] value, CancellationToken cancellationToken = default)
     {
         if (value.Length != 2)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeEqualToTwo);
+            throw new ArgumentOutOfRangeException(nameof(value), ErrorMessage.ModbusClient_ArrayLengthMustBeEqualToTwo);
 
         var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.WriteSingleRegister, writer =>
         {
@@ -354,8 +359,11 @@ public abstract partial class ModbusClient
     public async Task WriteMultipleCoilsAsync(int unitIdentifier, int startingAddress, bool[] values, CancellationToken cancellationToken = default)
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var startingAddress_converted = ConvertUshort(startingAddress);
+        var startingAddress_converted = ConvertUshort(startingAddress, nameof(startingAddress));
         var quantityOfOutputs = values.Length;
+
+        CheckQuantity(quantityOfOutputs, MaxWriteBits, nameof(values));
+
         var byteCount = (quantityOfOutputs + 7) / 8;
         var convertedData = new byte[byteCount];
 
@@ -428,15 +436,11 @@ public abstract partial class ModbusClient
                                                                                                                                                                             where TWrite : unmanaged
     {
         var unitIdentifier_converted = ConvertUnitIdentifier(unitIdentifier);
-        var readStartingAddress_converted = ConvertUshort(readStartingAddress);
-        var readCount_converted = ConvertUshort(readCount);
-        var writeStartingAddress_converted = ConvertUshort(writeStartingAddress);
+        var readStartingAddress_converted = ConvertUshort(readStartingAddress, nameof(readStartingAddress));
+        var writeStartingAddress_converted = ConvertUshort(writeStartingAddress, nameof(writeStartingAddress));
 
-        if (SwapBytes)
-            ModbusUtils.SwitchEndianness(dataset.AsSpan());
-
-        var readQuantity = ConvertSize<TRead>(readCount_converted);
-        var byteData = MemoryMarshal.Cast<TWrite, byte>(dataset).ToArray();
+        var readQuantity = ConvertSize<TRead>(readCount);
+        var byteData = GetBytes(dataset);
 
         var dataset2 = SpanExtensions.Cast<byte, TRead>(await ReadWriteMultipleRegistersAsync(unitIdentifier_converted, readStartingAddress_converted, readQuantity, writeStartingAddress_converted, byteData, cancellationToken).ConfigureAwait(false));
 
@@ -458,9 +462,12 @@ public abstract partial class ModbusClient
     public async Task<Memory<byte>> ReadWriteMultipleRegistersAsync(byte unitIdentifier, ushort readStartingAddress, ushort readQuantity, ushort writeStartingAddress, byte[] dataset, CancellationToken cancellationToken = default)
     {
         if (dataset.Length < 2 || dataset.Length % 2 != 0)
-            throw new ArgumentOutOfRangeException(ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
+            throw new ArgumentOutOfRangeException(nameof(dataset), ErrorMessage.ModbusClient_ArrayLengthMustBeGreaterThanTwoAndEven);
 
         var writeQuantity = dataset.Length / 2;
+
+        CheckQuantity(readQuantity, MaxReadRegisters, nameof(readQuantity));
+        CheckQuantity(writeQuantity, MaxReadWriteRegisters, nameof(dataset));
 
         var buffer = await TransceiveFrameAsync(unitIdentifier, ModbusFunctionCode.ReadWriteMultipleRegisters, writer =>
         {

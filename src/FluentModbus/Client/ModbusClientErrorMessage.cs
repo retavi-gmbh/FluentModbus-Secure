@@ -28,4 +28,8 @@ internal static class ModbusClientErrorMessage
     public const string WriteTimeout = "The asynchronous write operation timed out.";
 
     public const string Cancelled = "The request was cancelled.";
+
+    public const string QuantityOutOfRange = "The quantity is out of range. A request of this kind carries 1 to {0} values.";
+
+    public const string NoResponse = "The serial port returned no data: no response was received within its read timeout.";
 }

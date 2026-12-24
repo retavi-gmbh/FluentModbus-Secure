@@ -45,10 +45,16 @@ public partial class ModbusRtuClient
         _frameBuffer.Writer.Write(crc);
         frameLength = (int)_frameBuffer.Writer.BaseStream.Position;
 
+        // Two frames are separated by a silent interval. Without it the devices on the line take
+        // the end of the previous frame and this request as one frame and drop both.
+        await WaitForSilenceAsync(cancellationToken).ConfigureAwait(false);
+
         // What is in the input buffer now was received before this request is sent: a response
-        // that came too late, or noise. An RTU frame has no transaction identifier, so it could
-        // not be told from the answer to this request. (IModbusRtuSerialPort has no such
-        // operation, so this is possible for a ModbusRtuSerialPort only.)
+        // that came too late, the answer of a device to a broadcast, or noise. An RTU frame has
+        // no transaction identifier, so it could not be told from the answer to this request.
+        // This comes after the wait, which is time in which such data arrives.
+        // (IModbusRtuSerialPort has no such operation, so this is possible for a
+        // ModbusRtuSerialPort only.)
         if (_serialPort!.Value.Value is IModbusRtuSerialPortInput serialPortInput)
             serialPortInput.DiscardInBuffer();
 
@@ -57,14 +63,28 @@ public partial class ModbusRtuClient
 
         // special case: broadcast (only for write commands)
         if (unitIdentifier == 0)
+        {
+            // Nobody answers a broadcast. When the write returns, the frame is not necessarily
+            // on the line yet, and the devices need time to process it (turnaround delay).
+            StartSilence(GetTransmissionTime(frameLength) + TimeSpan.FromMilliseconds(Math.Max(0, BroadcastTurnaroundDelay)));
+
             return _frameBuffer.Buffer.AsMemory(0, 0);
+        }
 
         // wait for and process response
         frameLength = 0;
 
         while (true)
         {
-            frameLength += await _serialPort!.Value.Value.ReadAsync(_frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength, cancellationToken).ConfigureAwait(false);
+            var partialLength = await _serialPort!.Value.Value.ReadAsync(_frameBuffer.Buffer, frameLength, MaxFrameLength - frameLength, cancellationToken).ConfigureAwait(false);
+
+            // A serial port waits until data arrives or its read timeout expires. One that
+            // returns without data reports the timeout this way; reading again would wait
+            // without an end for a device that does not answer.
+            if (partialLength <= 0)
+                throw new TimeoutException(ModbusClientErrorMessage.NoResponse);
+
+            frameLength += partialLength;
 
             // a port that reports more than it was asked for
             if (frameLength > MaxFrameLength)
@@ -78,6 +98,9 @@ public partial class ModbusRtuClient
             if (frameLength == MaxFrameLength)
                 throw new ModbusException(ModbusClientErrorMessage.NoValidResponseFrame);
         }
+
+        // the response has just ended
+        StartSilence(TimeSpan.Zero);
 
         var rawFunctionCode = _frameBuffer.Buffer[1];                                   // 01     Function Code
 
@@ -96,5 +119,5 @@ public partial class ModbusRtuClient
         }
 
         return _frameBuffer.Buffer.AsMemory(1, frameLength - 3);
-    }    
+    }
 }

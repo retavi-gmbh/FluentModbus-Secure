@@ -125,9 +125,12 @@ public class PlainModbusTests
         var exception = Assert.Throws<ModbusException>(() => client.ReadHoldingRegisters<short>(0, 100, 1));
         Assert.Equal(ModbusExceptionCode.IllegalDataAddress, exception.ExceptionCode);
 
-        // more registers than a response can carry
-        exception = Assert.Throws<ModbusException>(() => client.ReadHoldingRegisters<short>(0, 0, 126));
-        Assert.Equal(ModbusExceptionCode.IllegalDataValue, exception.ExceptionCode);
+        // a range that ends behind the last address
+        exception = Assert.Throws<ModbusException>(() => client.ReadHoldingRegisters<short>(0, 65535, 2));
+        Assert.Equal(ModbusExceptionCode.IllegalDataAddress, exception.ExceptionCode);
+
+        // more registers than a response can carry: the client does not send such a request
+        Assert.Throws<ArgumentOutOfRangeException>(() => client.ReadHoldingRegisters<short>(0, 0, 126));
 
         // the connection survives a Modbus exception
         Assert.True(client.IsConnected);
@@ -209,8 +212,11 @@ public class PlainModbusTests
         Assert.Equal((short)-3, (await client.ReadHoldingRegistersAsync<short>(1, 7, 1)).Span[0]);
 
         // a request the server rejects
-        var exception = Assert.Throws<ModbusException>(() => client.ReadHoldingRegisters<short>(1, 0, 126));
-        Assert.Equal(ModbusExceptionCode.IllegalDataValue, exception.ExceptionCode);
+        var exception = Assert.Throws<ModbusException>(() => client.ReadHoldingRegisters<short>(1, 65535, 2));
+        Assert.Equal(ModbusExceptionCode.IllegalDataAddress, exception.ExceptionCode);
+
+        // a request the client does not send
+        Assert.Throws<ArgumentOutOfRangeException>(() => client.ReadHoldingRegisters<short>(1, 0, 126));
     }
 
     [Fact]

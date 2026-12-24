@@ -19,6 +19,7 @@ public partial class ModbusRtuClient
         var signature = match.Groups[2].Value;
         var body = match.Groups[3].Value;
         body = Regex.Replace(body, "AsSpan", "AsMemory");
+        body = Regex.Replace(body, @"WaitForSilence\(\);", "await WaitForSilenceAsync(cancellationToken).ConfigureAwait(false);");
         body = Regex.Replace(body, @"_serialPort!.Value.Value.Write\((.*?)\)", m => $"await _serialPort!.Value.Value.WriteAsync({m.Groups[1]}, cancellationToken).ConfigureAwait(false)");
         body = Regex.Replace(body, @"_serialPort!.Value.Value.Read\((.*?)\)", m => $"await _serialPort!.Value.Value.ReadAsync({m.Groups[1]}, cancellationToken).ConfigureAwait(false)");
         

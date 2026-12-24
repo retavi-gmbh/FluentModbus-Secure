@@ -48,14 +48,17 @@ public class ModbusRtuServerTests : IClassFixture<XUnitFixture>
         using var server = new ModbusRtuServer(unitIdentifier: 1);
         server.Start(serialPort);
 
-        var client = new ModbusRtuClient();
+        // The requests go to unit 0: they are broadcasts, which the server executes and does not
+        // answer. The client keeps the times of a serial line between two frames; with a high
+        // baud rate and without turnaround delay that is 1.75 ms per request.
+        var client = new ModbusRtuClient { BaudRate = 921600, BroadcastTurnaroundDelay = 0 };
         client.Initialize(serialPort, ModbusEndianness.LittleEndian);
 
         await Task.Run(() =>
         {
             var data = Enumerable.Range(0, 20).Select(i => (float)i).ToArray();
             var sw = Stopwatch.StartNew();
-            var iterations = 10000;
+            var iterations = 1000;
 
             for (int i = 0; i < iterations; i++)
             {

@@ -443,9 +443,9 @@ public class ProtocolTests : IClassFixture<XUnitFixture>
         Action action1 = () => client.ReadHoldingRegisters<ushort>(0, 0, 126);
         Action action2 = () => client.ReadInputRegisters<ushort>(0, 0, 126);
 
-        // Assert
-        Assert.Throws<ModbusException>(action1);
-        Assert.Throws<ModbusException>(action2);
+        // Assert: the client does not send a request the protocol cannot carry
+        Assert.Throws<ArgumentOutOfRangeException>(action1);
+        Assert.Throws<ArgumentOutOfRangeException>(action2);
     }
 
     [Fact]
@@ -463,8 +463,8 @@ public class ProtocolTests : IClassFixture<XUnitFixture>
         // Act
         Action action = () => client.WriteMultipleRegisters<ushort>(0, 0, new ushort[124]);
 
-        // Assert
-        Assert.Throws<ModbusException>(action);
+        // Assert: the client does not send a request the protocol cannot carry
+        Assert.Throws<ArgumentOutOfRangeException>(action);
     }
 
     [Fact]
@@ -482,8 +482,8 @@ public class ProtocolTests : IClassFixture<XUnitFixture>
         // Act
         Action action = () => client.ReadHoldingRegisters<byte>(0, 0, 0);
 
-        // Assert
-        Assert.Throws<ModbusException>(action);
+        // Assert: the client does not send a request for nothing
+        Assert.Throws<ArgumentOutOfRangeException>(action);
     }
 
     [Fact]
