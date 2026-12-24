@@ -12,7 +12,16 @@ namespace FluentModbus.E2E;
 /// </summary>
 internal static class E2EEnvironment
 {
-    private static readonly Lazy<string?> _pymodbus = new(() => Probe("python3", "-c", "import pymodbus; print(pymodbus.__version__)"));
+    /// <summary>
+    /// The Python interpreter. On Windows it is called <c>python</c> (a <c>python3</c> there is
+    /// at best the placeholder of the Store); <c>FLUENTMODBUS_E2E_PYTHON</c> names another one.
+    /// </summary>
+    public static string Python { get; } =
+        Environment.GetEnvironmentVariable("FLUENTMODBUS_E2E_PYTHON") is { Length: > 0 } custom ? custom
+        : OperatingSystem.IsWindows() ? "python"
+        : "python3";
+
+    private static readonly Lazy<string?> _pymodbus = new(() => Probe(Python, "-c", "import pymodbus; print(pymodbus.__version__)"));
     private static readonly Lazy<string?> _openssl = new(() => Probe("openssl", "version"));
 
     public static string? PymodbusVersion => _pymodbus.Value;
@@ -38,7 +47,7 @@ internal static class E2EEnvironment
         }
     }
 
-    public static void RequirePymodbus() => Require(PymodbusVersion, "python3 with the pymodbus package");
+    public static void RequirePymodbus() => Require(PymodbusVersion, "Python with the pymodbus package");
 
     public static void RequireOpenSsl() => Require(OpenSslVersion, "the openssl command line tool");
 

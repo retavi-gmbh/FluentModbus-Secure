@@ -363,6 +363,14 @@ internal static class TestPki
         return result;
     }
 
+    // ----- What the platform can do -----
+
+    /// <summary>
+    /// Whether the operating system offers TLS 1.3. Windows does from Windows 11 and Windows
+    /// Server 2022 on (build 20348); Windows 10 and Windows Server 2019 end at TLS 1.2.
+    /// </summary>
+    public static bool SupportsTls13 { get; } = !OperatingSystem.IsWindows() || Environment.OSVersion.Version.Build >= 20348;
+
     // ----- Windows: what the tests leave in the certificate store -----
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _created = new();
@@ -376,10 +384,16 @@ internal static class TestPki
             AppDomain.CurrentDomain.ProcessExit += (_, _) => RemoveFromIntermediateStore();
     }
 
-    /// <summary>Removes the certificates created by this class from the intermediate CA stores (Windows).</summary>
-    public static int RemoveFromIntermediateStore()
+    /// <summary>
+    /// Removes the certificates created by this class from the intermediate CA stores (Windows):
+    /// all of them, or the given ones.
+    /// </summary>
+    public static int RemoveFromIntermediateStore(params X509Certificate2[] only)
     {
         var removed = 0;
+
+        if (!OperatingSystem.IsWindows())
+            return removed;
 
         foreach (var location in new[] { StoreLocation.CurrentUser, StoreLocation.LocalMachine })
         {
@@ -390,7 +404,7 @@ internal static class TestPki
 
                 foreach (var certificate in store.Certificates)
                 {
-                    if (_created.ContainsKey(certificate.Thumbprint))
+                    if (_created.ContainsKey(certificate.Thumbprint) && (only.Length == 0 || only.Any(item => item.Thumbprint == certificate.Thumbprint)))
                     {
                         store.Remove(certificate);
                         removed++;

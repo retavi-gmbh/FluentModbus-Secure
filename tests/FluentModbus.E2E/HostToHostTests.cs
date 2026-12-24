@@ -115,6 +115,8 @@ public class HostToHostTests : IClassFixture<PkiFixture>
     [Fact]
     public void TwoLevelPki_ClientThatDoesNotSendItsChainIsRejected()
     {
+        _pki.ForgetIntermediate();
+
         var port = E2EEnvironment.GetFreePort();
         using var server = Programs.StartServer(_pki, port);
         using var client = Programs.StartClient(_pki, port, "operator-2");

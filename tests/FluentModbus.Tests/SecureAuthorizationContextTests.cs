@@ -239,7 +239,7 @@ public class SecureAuthorizationContextTests : IClassFixture<XUnitFixture>, IDis
         Assert.Contains(_operator.Thumbprint, entry.Message);
         Assert.Contains("role operator", entry.Message);
         Assert.Contains("127.0.0.1:", entry.Message);
-        Assert.Contains("Tls13", entry.Message);
+        Assert.Contains(TestPki.SupportsTls13 ? "Tls13" : "Tls12", entry.Message);
     }
 
     [Fact]

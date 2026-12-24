@@ -1,3 +1,4 @@
+using FluentModbus.Tests;
 using Xunit;
 
 namespace FluentModbus.E2E;
@@ -78,6 +79,7 @@ public class OpenSslTests : IClassFixture<PkiFixture>
     public void Negotiates_Tls12AndTls13(string argument, string expectedProtocol)
     {
         E2EEnvironment.RequireOpenSsl();
+        Skip.If(expectedProtocol == "TLSv1.3" && !TestPki.SupportsTls13, "This version of Windows has no TLS 1.3.");
 
         var port = E2EEnvironment.GetFreePort();
         using var server = Programs.StartServer(_pki, port);
@@ -183,6 +185,7 @@ public class OpenSslTests : IClassFixture<PkiFixture>
     public void TwoLevelPki_WithoutTheIntermediateTheChainCannotBeBuilt()
     {
         E2EEnvironment.RequireOpenSsl();
+        _pki.ForgetIntermediate();
 
         var port = E2EEnvironment.GetFreePort();
 

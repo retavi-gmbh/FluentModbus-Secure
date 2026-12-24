@@ -114,8 +114,9 @@ public abstract class ModbusTcpSecurityOptions
     /// <summary>
     /// When <see langword="true"/>, restricts the negotiated cipher suites to a modern,
     /// Modbus-Security-compliant set (mandatory minimum <c>TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256</c>
-    /// plus other AEAD suites). Only effective on net8.0 and non-Windows platforms; ignored on
-    /// netstandard2.1 and on Windows (where the OS does not support programmatic cipher policies).
+    /// plus other AEAD suites). Only effective on net8.0. On Linux and macOS only these suites are
+    /// offered; on Windows, where the operating system decides what is offered, a connection that
+    /// was negotiated with another suite is closed right after the handshake.
     /// Default is <see langword="false"/> (the operating system chooses the cipher suites).
     /// </summary>
     public bool EnforceSpecCipherSuites { get; set; } = false;

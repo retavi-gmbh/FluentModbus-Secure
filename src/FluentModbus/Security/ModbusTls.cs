@@ -665,6 +665,8 @@ internal static class ModbusTls
             // Bound the handshake with a cancellation token so a stalled server cannot block forever.
             using var timeoutCts = new CancellationTokenSource(options.HandshakeTimeout);
             sslStream.AuthenticateAsClientAsync(authOptions, timeoutCts.Token).GetAwaiter().GetResult();
+
+            CheckCipherSuite(sslStream, options);
         }
         catch (AuthenticationException ex) when (outcome.RejectionReason is not null)
         {
@@ -776,6 +778,8 @@ internal static class ModbusTls
                 await sslStream.AuthenticateAsServerAsync(authOptions, timeoutCts.Token).ConfigureAwait(false);
             }
 
+            CheckCipherSuite(sslStream, options);
+
             clientCertificate = sslStream.RemoteCertificate is null
                 ? null
                 : new X509Certificate2(sslStream.RemoteCertificate);
@@ -818,7 +822,18 @@ internal static class ModbusTls
         }
     }
 
-    // Cipher-suite enforcement is only available on net8.0 (CipherSuitesPolicy is not part of the
+    // Windows cannot be told which cipher suites to offer (see ApplyCipherSuites). There - and,
+    // as a second look, everywhere else - the result of the handshake is checked: a connection
+    // that came about with another cipher suite is refused before a request passes over it.
+    private static void CheckCipherSuite(SslStream sslStream, ModbusTcpSecurityOptions options)
+    {
+#if NET8_0_OR_GREATER
+        if (options.EnforceSpecCipherSuites && Array.IndexOf(SpecCipherSuites, sslStream.NegotiatedCipherSuite) < 0)
+            throw new AuthenticationException($"The cipher suite {sslStream.NegotiatedCipherSuite} was negotiated, which is not one of the cipher suites that {nameof(ModbusTcpSecurityOptions.EnforceSpecCipherSuites)} allows.");
+#endif
+    }
+
+    // Offering only certain cipher suites is available on net8.0 (CipherSuitesPolicy is not part of the
     // netstandard2.1 surface) and not on Windows (Schannel throws on CipherSuitesPolicy).
     private static void ApplyCipherSuites(SslClientAuthenticationOptions authOptions, ModbusTcpSecurityOptions options)
     {

@@ -48,6 +48,14 @@ public sealed class PkiFixture : IDisposable
 
     public X509Certificate2 Intermediate { get; }
 
+    /// <summary>
+    /// Windows only: takes the intermediate CA of this fixture out of the store "Intermediate
+    /// Certification Authorities", where .NET puts every intermediate certificate a side sends
+    /// and where Windows looks when a peer does not send its chain. An earlier test of the same
+    /// class that sent the chain would otherwise decide what a test without the chain sees.
+    /// </summary>
+    public void ForgetIntermediate() => TestPki.RemoveFromIntermediateStore(Intermediate);
+
     /// <summary>The certificate followed by its intermediate CA, as most programs expect a chain file.</summary>
     public string ChainPem(string name) => PathOf(name + "-chain.pem");
 

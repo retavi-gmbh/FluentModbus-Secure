@@ -36,8 +36,9 @@ internal sealed class OpenSslCa
             "[ ca ]",
             "default_ca = this_ca",
             "[ this_ca ]",
-            $"database = {Path.Combine(_directory, "index.txt")}",
-            $"crlnumber = {Path.Combine(_directory, "crlnumber")}",
+            // with forward slashes: a backslash is an escape character in this file
+            $"database = {Path.Combine(_directory, "index.txt").Replace('\\', '/')}",
+            $"crlnumber = {Path.Combine(_directory, "crlnumber").Replace('\\', '/')}",
             "default_md = sha256",
             "default_crl_days = 7",
             "crl_extensions = crl_ext",

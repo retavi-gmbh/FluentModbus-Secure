@@ -84,7 +84,7 @@ internal static class Programs
 
         all.AddRange(operations);
 
-        using var process = ManagedProcess.Start("python3", all);
+        using var process = ManagedProcess.Start(E2EEnvironment.Python, all);
 
         if (!process.WaitForExit(TimeSpan.FromSeconds(60)))
             throw new TimeoutException($"The pymodbus client did not finish.\n{process.StandardOutput}\n{process.StandardError}");
@@ -100,7 +100,7 @@ internal static class Programs
 
     public static ManagedProcess StartPymodbusServer(PkiFixture pki, int port, string certificate = "server", string? ca = null)
     {
-        var server = ManagedProcess.Start("python3", new[]
+        var server = ManagedProcess.Start(E2EEnvironment.Python, new[]
         {
             Path.Combine(E2EEnvironment.ScriptsDirectory, "pymodbus_server.py"),
             "--port", port.ToString(),
